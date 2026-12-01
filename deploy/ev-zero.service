@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=EV-Zero EO Mini Pro 2 controller (ESPHome native API)
+# Start once udev has given the SPI and GPIO devices to their groups (TAG+="systemd" in
+# 99-ev-zero-hw.rules), not before the network: charge control must not wait for Wi-Fi, and the
+# ESPHome API listens on all addresses, so it needs no network to start.
+Wants=dev-spidev0.0.device dev-gpiochip0.device
+After=dev-spidev0.0.device dev-gpiochip0.device
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/ev-zero daemon
+ExecStopPost=-/usr/local/bin/ev-zero stop-charge
+Environment=GOMEMLIMIT=12MiB
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200
+User=ev-zero
+Group=ev-zero
+SupplementaryGroups=spi gpio
+StateDirectory=ev-zero
+StateDirectoryMode=0700
+RuntimeDirectory=ev-zero
+RuntimeDirectoryMode=0750
+LoadCredential=noise_key:/etc/ev-zero/noise.key
+WatchdogSec=30s
+Restart=always
+RestartSec=2s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service adjtimex clock_adjtime clock_adjtime64
+SystemCallArchitectures=native
+DevicePolicy=closed
+DeviceAllow=/dev/spidev0.0 rw
+DeviceAllow=/dev/gpiochip0 rw
+MemoryMax=32M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

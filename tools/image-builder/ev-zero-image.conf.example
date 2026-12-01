@@ -1,0 +1,104 @@
+# EV-Zero SD card image build configuration.
+#
+#   cp ev-zero-image.conf.example ev-zero-image.conf
+#   chmod 600 ev-zero-image.conf   # holds Wi-Fi PSK / passwords / Noise key
+#
+# This file is sourced by build-image.sh as bash, so quote values.
+# Check it without building anything (no root needed): ./build-image.sh -n
+
+# --- Wi-Fi ------------------------------------------------------------------
+# The Pi Zero W only supports 2.4 GHz Wi-Fi (WPA2 or WPA2/WPA3 mixed).
+WIFI_SSID="MyHomeNetwork"
+WIFI_PSK="my-wifi-password"        # 8-63 char passphrase or 64-hex raw PSK; empty for an open network
+WIFI_HIDDEN="no"                   # "yes" if the SSID is not broadcast
+# Two-letter ISO 3166 country code (e.g. GB, IE, DE, FR, NL, US, AU).
+# Required so the Wi-Fi radio is unblocked with the right regulatory domain.
+WIFI_COUNTRY="GB"
+# "2.4" forces 2.4 GHz (wifi.band=bg); "any" leaves band unset. ("5" is rejected: Pi Zero W is 2.4 GHz only.)
+WIFI_BAND="2.4"
+# "no" disables Wi-Fi power saving (recommended on Pi Zero W).
+WIFI_POWER_SAVE="no"
+# "no" disables brcmfmac firmware roaming (options brcmfmac roamoff=1).
+WIFI_ROAMING="no"
+
+# --- System -----------------------------------------------------------------
+IMAGE_HOSTNAME="mini-pro"          # announced via mDNS as <hostname>.local
+TIMEZONE="Europe/London"           # charging timers use local time
+LOCALE="en_GB.UTF-8"               # empty keeps image default
+
+# --- Access -----------------------------------------------------------------
+ADMIN_USER="pi"                    # non-root admin user (cannot be "root" or "ev-zero")
+# Empty leaves password login locked and gives ADMIN_USER passwordless sudo
+# (recommended when using SSH_AUTHORIZED_KEYS).
+USER_PASSWORD=""
+# OpenSSH public key text ("ssh-ed25519 AAAA... me@host", one per line) or path
+# to a .pub file (e.g. "~/.ssh/id_ed25519.pub"). Never put a private key here.
+SSH_AUTHORIZED_KEYS=""
+# With ENABLE_SSH="yes" you must set SSH_AUTHORIZED_KEYS or USER_PASSWORD, or the
+# build stops: nobody could log in. Keys without a password make SSH key-only
+# (/etc/ssh/sshd_config.d/00-ev-zero-ssh.conf).
+ENABLE_SSH="yes"
+
+# --- EV-Zero ----------------------------------------------------------------
+# Path to the 32-bit ARM ev-zero binary. Empty uses ../../build/pi/ev-zero
+# (and runs 'make pi' automatically if Go is installed).
+EV_ZERO_BIN=""
+# Optional pre-generated 32-byte Base64 ESPHome Noise PSK. Empty generates a
+# fresh random key during the build and saves it to out/<image>.noise.key.
+NOISE_KEY=""
+# Optional LAN NTP server IP or hostname (recommended for firewalled chargers),
+# e.g. "192.0.2.1" or "<router-ip>".
+NTP_SERVER=""
+# Keep systemd journal across reboots (capped at 32 MB).
+PERSISTENT_LOGS="yes"
+# Local-gateway Wi-Fi connectivity watchdog (never pings external internet).
+# Allowing ICMP echo (ping) to the gateway (or WIFI_WATCHDOG_TARGET below) is
+# recommended, not required: ARP replies or a connected Home Assistant also count.
+WIFI_WATCHDOG="yes"
+# Optional IPv4 address for the Wi-Fi watchdog to ping instead of the IPv4
+# default gateway (e.g. "192.0.2.1"). Hostnames are not accepted; empty or "auto"
+# means the default gateway.
+WIFI_WATCHDOG_TARGET=""
+# "yes" allows the watchdog's last-resort reboot at the 12th failed check (about
+# 28 min), after it has restarted the Wi-Fi driver at check 9. It is heavily guarded:
+# never while charging, in mode On or during a Timer schedule with a car plugged in,
+# at most once per outage, and only when Wi-Fi is really down (not associated with
+# the access point, not just a gateway that ignores pings). "no" never reboots.
+WIFI_WATCHDOG_REBOOT="yes"
+# BCM2835 hardware watchdog (RuntimeWatchdogSec=1m, RebootWatchdogSec=2m; adds
+# dtparam=watchdog=on only on older kernels/DTBs without early-watchdog): enabled by
+# default for dedicated charger images (set "no" to explicitly disable).
+ENABLE_HW_WATCHDOG="yes"
+# Disable Bluetooth (dtoverlay=disable-bt, and purge bluez/pi-bluetooth when
+# SLIM_IMAGE="yes") to reduce 2.4 GHz radio contention on the Pi Zero W. This also
+# adds enable_uart=0 and a hciuart.service drop-in, so the UART stays off GPIO14/15.
+DISABLE_BT="yes"
+
+# --- Base OS & Slimming -----------------------------------------------------
+# 32-bit Raspberry Pi OS Lite is required for the Pi Zero W (ARMv6). The _latest
+# link follows new releases; for a repeatable build, point it at one dated release
+# and set BASE_IMAGE_SHA256 to that .img.xz's published SHA-256.
+BASE_IMAGE_URL="https://downloads.raspberrypi.org/raspios_lite_armhf_latest"
+# Optional 64-hex-digit SHA-256 of the .img.xz; the build stops if it differs.
+BASE_IMAGE_SHA256=""
+# The builder accepts bookworm and trixie bases and stops on any other
+# release unless this is "yes".
+ALLOW_UNSUPPORTED_BASE="no"
+# Remove unnecessary packages (rpi-connect-lite, man-db, modemmanager,
+# triggerhappy, plus bluez/pi-bluetooth when DISABLE_BT="yes"), disable
+# background apt timers, and disable audio/camera/display auto-detection.
+SLIM_IMAGE="yes"
+
+# --- Build ------------------------------------------------------------------
+GROW_MB=1024                       # extra root filesystem space (MB) for upgrade
+XZ_LEVEL=6                         # 0-9; 9 is smaller but much slower
+OUTPUT_DIR="$SCRIPT_DIR/out"
+# Working directory for the unpacked/mounted image (deleted after build). Empty uses
+# ./work; set a local Linux path (e.g. "/var/tmp/ev-zero-work") when building from a
+# shared/container mount such as virtiofs or /mnt/c.
+WORK_DIR=""
+# Cache directory for the downloaded base Raspberry Pi OS image. Empty uses ./cache.
+CACHE_DIR=""
+# Optional directory to also copy the finished .img.xz and .sha256 into
+# (e.g. "/mnt/c/Users/<user>/Downloads" on WSL2). The .noise.key file is NOT copied.
+COPY_TO=""

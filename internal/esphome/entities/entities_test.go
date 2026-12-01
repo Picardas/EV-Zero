@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: MIT
+
+package entities
+
+import (
+	"bufio"
+	"errors"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/Picardas/ev-zero/internal/esphome/apipb"
+	"github.com/Picardas/ev-zero/internal/model"
+)
+
+// snakeCase is ESPHome's str_sanitize(str_snake_case(name)): lower case, spaces to '_', and
+// anything outside [a-z0-9_-] to '_'.
+func snakeCase(name string) string {
+	var b strings.Builder
+	for _, c := range strings.ToLower(name) {
+		switch {
+		case c == ' ':
+			b.WriteByte('_')
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '-':
+			b.WriteRune(c)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+type specRow struct {
+	key                                                        uint32
+	platform, name, objectID, icon, unit, devClass, stateClass string
+	dec, ec                                                    string
+}
+
+// specTable parses the entity table in SPEC §9.6 straight from docs/SPEC.md.
+func specTable(t *testing.T) []specRow {
+	t.Helper()
+	f, err := os.Open("../../../docs/SPEC.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var rows []specRow
+	in := false
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		l := sc.Text()
+		if strings.HasPrefix(l, "### 9.6 ") {
+			in = true
+			continue
+		}
+		if in && strings.HasPrefix(l, "### ") {
+			break
+		}
+		if !in || !strings.HasPrefix(l, "| 0x") {
+			continue
+		}
+		c := strings.Split(l, "|")
+		for i := range c {
+			c[i] = strings.TrimSpace(c[i])
+		}
+		k, err := strconv.ParseUint(c[1][2:], 16, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, specRow{key: uint32(k), platform: c[2], name: c[3], objectID: c[4], icon: c[5],
+			unit: c[6], devClass: c[7], stateClass: c[8], dec: c[9], ec: c[10]})
+	}
+	return rows
+}
+
+var stateClassNames = map[apipb.SensorStateClass]string{
+	SCNone: "", SCMeasurement: "measurement", SCTotalIncreasing: "total_increasing", SCTotal: "total",
+}
+
+// TestTableMatchesSpec checks every attribute against SPEC §9.6 (SPEC §13.1).
+func TestTableMatchesSpec(t *testing.T) {
+	rows := specTable(t)
+	if len(rows) != 33 || len(All()) != 33 {
+		t.Fatalf("spec rows %d, table %d; want 33", len(rows), len(All()))
+	}
+	seen := map[uint32]bool{}
+	for i, r := range rows {
+		e := &All()[i]
+		if e.Key != r.key {
+			t.Errorf("row %d: key 0x%X, spec 0x%X (order must follow §9.6)", i, e.Key, r.key)
+			continue
+		}
+		if seen[e.Key] {
+			t.Errorf("duplicate key 0x%X", e.Key)
+		}
+		seen[e.Key] = true
+		if ByKey(e.Key) != e {
+			t.Errorf("ByKey(0x%X) mismatch", e.Key)
+		}
+		ec := ""
+		if e.Category != CatNone {
+			ec = strconv.Itoa(int(e.Category))
+		}
+		dec := ""
+		if e.Platform == Sensor {
+			dec = strconv.Itoa(int(e.Decimals))
+		}
+		got := specRow{key: e.Key, platform: e.Platform.String(), name: e.Name, objectID: e.ObjectID, icon: e.Icon,
+			unit: e.Unit, devClass: e.DeviceClass, stateClass: stateClassNames[e.StateClass], dec: dec, ec: ec}
+		if got != r {
+			t.Errorf("0x%X:\n got %+v\nspec %+v", e.Key, got, r)
+		}
+		if e.ObjectID != snakeCase(e.Name) {
+			t.Errorf("0x%X: object_id %q != snake_case(%q)", e.Key, e.ObjectID, e.Name)
+		}
+		if e.Platform != Sensor && (e.StateClass != SCNone || e.Decimals != 0) {
+			t.Errorf("0x%X: sensor-only attributes on a %s", e.Key, e.Platform)
+		}
+	}
+	n := ByKey(KeyVoltageCorrection)
+	if n.Min != 50 || n.Max != 150 || n.Step != 0.1 || n.Mode != apipb.NumberMode_NUMBER_MODE_BOX {
+		t.Errorf("number parameters %+v", n)
+	}
+	if o := ByKey(KeyChargeMode).Options; strings.Join(o, ",") != "Off,On,Timer" {
+		t.Errorf("select options %q", o)
+	}
+}
+
+func TestListMessages(t *testing.T) {
+	ids := map[Platform]uint16{Select: 52, Switch: 17, Time: 103, Number: 49, Button: 61, TextSensor: 18, Sensor: 16, BinarySensor: 12}
+	stateIDs := map[Platform]uint16{Select: 53, Switch: 26, Time: 104, Number: 50, TextSensor: 27, Sensor: 25, BinarySensor: 21}
+	snap := model.Snapshot{}
+	for i := range All() {
+		e := &All()[i]
+		m := e.ListMessage()
+		if apipb.ID(m) != ids[e.Platform] {
+			t.Errorf("0x%X: list message %T id %d", e.Key, m, apipb.ID(m))
+		}
+		// Every list message carries object_id, key and name in fields 1-3 and no unique_id.
+		fd := m.ProtoReflect().Descriptor().Fields()
+		r := m.ProtoReflect()
+		if r.Get(fd.ByNumber(1)).String() != e.ObjectID || uint32(r.Get(fd.ByNumber(2)).Uint()) != e.Key ||
+			r.Get(fd.ByNumber(3)).String() != e.Name || r.Get(fd.ByNumber(4)).String() != "" {
+			t.Errorf("0x%X: list fields 1-4 wrong: %v", e.Key, m)
+		}
+		if _, err := proto.Marshal(m); err != nil {
+			t.Error(err)
+		}
+		sm := e.StateMessage(e.State(&snap))
+		if e.Stateful() != (sm != nil) || (sm != nil && apipb.ID(sm) != stateIDs[e.Platform]) {
+			t.Errorf("0x%X: state message %T", e.Key, sm)
+		}
+	}
+}
+
+func connected() model.Snapshot {
+	s := model.Snapshot{
+		Settings: model.DefaultSettings(), ControllerConnected: true, RecordLen: 76, HasExtended: true, HasPhases: true,
+		FirmwareVersion: 0x53, ChargerState: 12, HubDutyLimit: 0x215, FrequencyHz: 50, VoltageV: 241.04,
+		MaxCurrentRaw: 0x215, WatchdogCurrent: 0, WatchdogTime: 0xA60, CurrentA: 31.9, PowerW: 7689.2,
+		SessionKWh: 1.2345, TotalKWh: 10.5, RS485Errors: 3, CPUTempC: 23.4, CPUTempOK: true, RSSIdBm: -70, RSSIOK: true,
+		ClockTrusted: true,
+	}
+	s.Settings.Mode = model.ModeTimer
+	s.Settings.Timers[1] = model.Timer{Enabled: true, Start: 23*60 + 30, End: 5}
+	return s
+}
+
+func TestStates(t *testing.T) {
+	s := connected()
+	want := map[uint32]State{
+		KeyChargeMode: {Text: "Timer"}, KeyTimer1Enabled: {}, KeyTimer1Start: {Minute: 30}, KeyTimer1End: {Minute: 270},
+		KeyTimer2Enabled: {Bool: true}, KeyTimer2Start: {Minute: 1410}, KeyTimer2End: {Minute: 5},
+		KeyVoltageCorrection: {Num: 77.8}, KeyChargerState: {Text: "charging"}, KeyChargingCurrent: {Num: 31.9},
+		KeyMainsVoltage: {Num: 241.04}, KeyChargingPower: {Num: 7689.2}, KeyMainsFrequency: {Num: 50},
+		KeySessionEnergy: {Num: 1.2345}, KeyTotalEnergy: {Num: 10.5}, KeyCableConnected: {Bool: true},
+		KeyVehicleConnected: {Bool: true}, KeyChargingActive: {Bool: true}, KeyMainsFault: {},
+		KeyControllerConnected: {Bool: true}, KeyClockSynced: {Bool: true}, KeyCPUTemperature: {Num: 23.4},
+		KeyWiFiSignal: {Num: -70}, KeyRS485Errors: {Num: 3}, KeyFirmwareVersion: {Text: "0x53"},
+		KeyPilotCurrentLimit: {Num: 0x215 * 0.06}, KeyWatchdogTimeout: {Num: 0xA60}, KeyWatchdogCurrent: {},
+		KeyHardwareMaxCurrent: {Num: 0x215 * 0.06}, KeyRandomStartDelay: {Bool: true}, KeyStartDelayRemaining: {},
+	}
+	for k, w := range want {
+		if got := ByKey(k).State(&s); got != w {
+			t.Errorf("0x%X: %+v, want %+v", k, got, w)
+		}
+	}
+	s.StartDelayPending, s.StartDelayRemaining = true, 311200*time.Millisecond
+	if got := ByKey(KeyStartDelayRemaining).State(&s).Num; got != 312 {
+		t.Errorf("start delay remaining %v", got)
+	}
+	tm := ByKey(KeyTimer2Start).StateMessage(ByKey(KeyTimer2Start).State(&s)).(*apipb.TimeStateResponse)
+	if tm.Hour != 23 || tm.Minute != 30 || tm.Second != 0 || tm.MissingState {
+		t.Errorf("time state %v", tm)
+	}
+	// The §7.5 predicates: 7 is cable only, 9 adds vehicle, 3 is a mains fault.
+	for _, c := range []struct {
+		st                   uint8
+		cable, veh, chg, flt bool
+	}{{6, false, false, false, false}, {7, true, false, false, false}, {9, true, true, false, false},
+		{11, true, true, true, false}, {17, false, false, false, false}, {18, true, true, false, false},
+		{3, false, false, false, true}, {200, false, false, false, false}} {
+		s.ChargerState = c.st
+		got := [4]bool{ByKey(KeyCableConnected).State(&s).Bool, ByKey(KeyVehicleConnected).State(&s).Bool,
+			ByKey(KeyChargingActive).State(&s).Bool, ByKey(KeyMainsFault).State(&s).Bool}
+		if got != [4]bool{c.cable, c.veh, c.chg, c.flt} {
+			t.Errorf("state %d: %v", c.st, got)
+		}
+	}
+}
+
+// TestMissing checks the SPEC §9.5 missing-state rules.
+func TestMissing(t *testing.T) {
+	disconnected := []uint32{KeyChargerState, KeyChargingCurrent, KeyMainsVoltage, KeyChargingPower, KeyMainsFrequency,
+		KeyCableConnected, KeyVehicleConnected, KeyChargingActive, KeyMainsFault, KeyFirmwareVersion,
+		KeyPilotCurrentLimit, KeyHardwareMaxCurrent, KeyWatchdogTimeout, KeyWatchdogCurrent}
+	short66 := []uint32{KeyWatchdogTimeout, KeyWatchdogCurrent, KeyHardwareMaxCurrent, KeyChargingCurrent, KeyChargingPower}
+	short76 := []uint32{KeyChargingCurrent, KeyChargingPower}
+	check := func(name string, s model.Snapshot, miss []uint32) {
+		set := map[uint32]bool{}
+		for _, k := range miss {
+			set[k] = true
+		}
+		for i := range All() {
+			e := &All()[i]
+			if !e.Stateful() {
+				continue
+			}
+			if got := e.State(&s).Missing; got != set[e.Key] {
+				t.Errorf("%s: 0x%X %s missing=%v, want %v", name, e.Key, e.ObjectID, got, set[e.Key])
+			}
+		}
+	}
+	check("connected", connected(), nil)
+	s := connected()
+	s.ControllerConnected = false
+	check("disconnected", s, disconnected)
+	s = connected()
+	s.RecordLen, s.HasExtended, s.HasPhases = 31, false, false
+	check("len31", s, short66)
+	s = connected()
+	s.RecordLen, s.HasPhases = 66, false
+	check("len66", s, short76)
+	s = connected()
+	s.CPUTempOK, s.RSSIOK = false, false
+	check("sysinfo", s, []uint32{KeyCPUTemperature, KeyWiFiSignal})
+	// Switches have no missing_state on the wire.
+	if m := ByKey(KeyTimer1Enabled).StateMessage(State{Missing: true}); m.ProtoReflect().Descriptor().Fields().ByName("missing_state") != nil {
+		t.Error("SwitchState has missing_state")
+	}
+}
+
+func TestEqual(t *testing.T) {
+	v := ByKey(KeyMainsVoltage)  // 1 decimal
+	p := ByKey(KeyChargingPower) // 0 decimals
+	e := ByKey(KeySessionEnergy) // 3 decimals
+	for _, c := range []struct {
+		e    *Entity
+		a, b State
+		eq   bool
+	}{
+		{v, num(241.04), num(241.02), true},
+		{v, num(241.04), num(241.06), false},
+		{p, num(7689.2), num(7689.4), true},
+		{p, num(7689.4), num(7689.6), false},
+		{e, num(1.2341), num(1.2344), true},
+		{e, num(1.2344), num(1.2346), false},
+		{v, missing, num(0), false},
+		{v, missing, missing, true},
+		{ByKey(KeyChargeMode), text("On"), text("On"), true},
+		{ByKey(KeyChargeMode), text("On"), text("Off"), false},
+		{ByKey(KeyVoltageCorrection), num(77.8), num(77.80000001), true},
+		{v, num(math.NaN()), num(1), false},
+	} {
+		if got := c.e.Equal(c.a, c.b); got != c.eq {
+			t.Errorf("%s %+v vs %+v: %v", c.e.ObjectID, c.a, c.b, got)
+		}
+	}
+}
+
+func TestDecode(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		in   proto.Message
+		cmd  model.Command
+		key  uint32
+		err  error
+	}{
+		{"t1 on", &apipb.SwitchCommandRequest{Key: KeyTimer1Enabled, State: true}, model.SetTimerEnabled{Index: 0, Enabled: true}, KeyTimer1Enabled, nil},
+		{"t2 off", &apipb.SwitchCommandRequest{Key: KeyTimer2Enabled}, model.SetTimerEnabled{Index: 1}, KeyTimer2Enabled, nil},
+		{"delay off", &apipb.SwitchCommandRequest{Key: KeyRandomStartDelay}, model.SetRandomStartDelay{}, KeyRandomStartDelay, nil},
+		{"switch wrong key", &apipb.SwitchCommandRequest{Key: KeyChargeMode}, nil, 0, ErrUnknownEntity},
+		{"switch no key", &apipb.SwitchCommandRequest{Key: 0x9999}, nil, 0, ErrUnknownEntity},
+		{"number ok", &apipb.NumberCommandRequest{Key: KeyVoltageCorrection, State: 77.8}, model.SetVoltageCorrection{Percent: 77.8}, KeyVoltageCorrection, nil},
+		{"number min", &apipb.NumberCommandRequest{Key: KeyVoltageCorrection, State: 50}, model.SetVoltageCorrection{Percent: 50}, KeyVoltageCorrection, nil},
+		{"number max", &apipb.NumberCommandRequest{Key: KeyVoltageCorrection, State: 150}, model.SetVoltageCorrection{Percent: 150}, KeyVoltageCorrection, nil},
+		{"number low", &apipb.NumberCommandRequest{Key: KeyVoltageCorrection, State: 49.9}, nil, KeyVoltageCorrection, ErrInvalidValue},
+		{"number high", &apipb.NumberCommandRequest{Key: KeyVoltageCorrection, State: 150.1}, nil, KeyVoltageCorrection, ErrInvalidValue},
+		{"number NaN", &apipb.NumberCommandRequest{Key: KeyVoltageCorrection, State: float32(math.NaN())}, nil, KeyVoltageCorrection, ErrInvalidValue},
+		{"number Inf", &apipb.NumberCommandRequest{Key: KeyVoltageCorrection, State: float32(math.Inf(1))}, nil, KeyVoltageCorrection, ErrInvalidValue},
+		{"select On", &apipb.SelectCommandRequest{Key: KeyChargeMode, State: "On"}, model.SetMode{Mode: model.ModeOn}, KeyChargeMode, nil},
+		{"select Timer", &apipb.SelectCommandRequest{Key: KeyChargeMode, State: "Timer"}, model.SetMode{Mode: model.ModeTimer}, KeyChargeMode, nil},
+		{"select lower", &apipb.SelectCommandRequest{Key: KeyChargeMode, State: "on"}, nil, KeyChargeMode, ErrInvalidValue},
+		{"select junk", &apipb.SelectCommandRequest{Key: KeyChargeMode, State: "Off "}, nil, KeyChargeMode, ErrInvalidValue},
+		{"button", &apipb.ButtonCommandRequest{Key: KeyResetBridge}, model.ResetBridge{}, KeyResetBridge, nil},
+		{"restart", &apipb.ButtonCommandRequest{Key: KeyRestart}, model.Reboot{}, KeyRestart, nil},
+		{"button wrong", &apipb.ButtonCommandRequest{Key: KeyTimer1Enabled}, nil, 0, ErrUnknownEntity},
+		{"button no key", &apipb.ButtonCommandRequest{Key: 0x1041}, nil, 0, ErrUnknownEntity},
+		{"time t1 start", &apipb.TimeCommandRequest{Key: KeyTimer1Start, Hour: 0, Minute: 30, Second: 59}, model.SetTimerStart{Index: 0, Minute: 30}, KeyTimer1Start, nil},
+		{"time t1 end", &apipb.TimeCommandRequest{Key: KeyTimer1End, Hour: 5, Minute: 30}, model.SetTimerEnd{Index: 0, Minute: 330}, KeyTimer1End, nil},
+		{"time t2 start", &apipb.TimeCommandRequest{Key: KeyTimer2Start, Hour: 23, Minute: 59}, model.SetTimerStart{Index: 1, Minute: 1439}, KeyTimer2Start, nil},
+		{"time t2 end", &apipb.TimeCommandRequest{Key: KeyTimer2End}, model.SetTimerEnd{Index: 1}, KeyTimer2End, nil},
+		{"time hour", &apipb.TimeCommandRequest{Key: KeyTimer2End, Hour: 24}, nil, KeyTimer2End, ErrInvalidValue},
+		{"time minute", &apipb.TimeCommandRequest{Key: KeyTimer2End, Minute: 60}, nil, KeyTimer2End, ErrInvalidValue},
+		{"time wrong key", &apipb.TimeCommandRequest{Key: KeyTotalEnergy}, nil, 0, ErrUnknownEntity},
+	} {
+		cmd, key, err := Decode(c.in)
+		if cmd != c.cmd || key != c.key || (c.err == nil) != (err == nil) || (c.err != nil && !errors.Is(err, c.err)) {
+			t.Errorf("%s: got (%#v, 0x%X, %v), want (%#v, 0x%X, %v)", c.name, cmd, key, err, c.cmd, c.key, c.err)
+		}
+	}
+	if _, _, err := Decode(&apipb.PingRequest{}); err == nil {
+		t.Error("PingRequest decoded as a command")
+	}
+	// Every controllable entity decodes.
+	for i := range All() {
+		e := &All()[i]
+		var m proto.Message
+		switch e.Platform {
+		case Switch:
+			m = &apipb.SwitchCommandRequest{Key: e.Key}
+		case Time:
+			m = &apipb.TimeCommandRequest{Key: e.Key}
+		case Button:
+			m = &apipb.ButtonCommandRequest{Key: e.Key}
+		case Select:
+			m = &apipb.SelectCommandRequest{Key: e.Key, State: "Off"}
+		case Number:
+			m = &apipb.NumberCommandRequest{Key: e.Key, State: 100}
+		default:
+			continue
+		}
+		if _, _, err := Decode(m); err != nil {
+			t.Errorf("0x%X: %v", e.Key, err)
+		}
+	}
+}

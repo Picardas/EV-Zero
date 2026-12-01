@@ -1,0 +1,35 @@
+# Expected raw reply bytes from the ESPHome API listener before the Noise handshake completes (SPEC §9.1, §9.3).
+# Each case is a fresh TCP connection; the server closes it afterwards. Server identity: node name "ev-zero", placeholder MAC 02:00:00:00:00:01.
+
+## Plaintext HelloRequest as HA sends it (preamble 0x00, varint len, type 1) -> plaintext probe
+C>S 00130a0f0a0e486f6d6520417373697374616e741001180a
+S>C 01001401456e6372797074696f6e207265717569726564
+    ascii: b'\x01\x00\x14\x01Encryption required'
+
+## Minimal plaintext frame 00 02 01 0a 00
+C>S 0002010a00
+S>C 01001401456e6372797074696f6e207265717569726564
+    ascii: b'\x01\x00\x14\x01Encryption required'
+
+## Bad preamble 0x02 -> silent close (WRN rejecting invalid client frame)
+C>S 020000
+S>C (nothing; connection closed)
+
+## Oversize frame length 0xFFFF (>2048) -> silent close
+C>S 01ffff
+S>C (nothing; connection closed)
+
+## Client hello + 49-byte handshake with garbage msg1 (= wrong PSK) -> server hello, then "Handshake MAC failure"
+C>S 01000001003100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+S>C 0100160165762d7a65726f00303230303030303030303031000100160148616e647368616b65204d4143206661696c757265
+    ascii: b'\x01\x00\x16\x01ev-zero\x00020000000001\x00\x01\x00\x16\x01Handshake MAC failure'
+
+## Client hello + short handshake (len 5) -> "Invalid handshake frame"
+C>S 0100000100050061626364
+S>C 0100160165762d7a65726f003032303030303030303030310001001801496e76616c69642068616e647368616b65206672616d65
+    ascii: b'\x01\x00\x16\x01ev-zero\x00020000000001\x00\x01\x00\x18\x01Invalid handshake frame'
+
+## Client hello + handshake whose first byte is 0x01 -> "Invalid handshake frame"
+C>S 01000001003101000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+S>C 0100160165762d7a65726f003032303030303030303030310001001801496e76616c69642068616e647368616b65206672616d65
+    ascii: b'\x01\x00\x16\x01ev-zero\x00020000000001\x00\x01\x00\x18\x01Invalid handshake frame'

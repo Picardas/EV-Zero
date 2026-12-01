@@ -1,0 +1,59 @@
+EV-Zero
+Copyright (c) 2026 Picardas
+Licensed under the MIT licence (see LICENSE). This repository, including its documentation, is licensed
+under the MIT licence.
+
+EV-Zero is an independent, unofficial hobby project. It is not made, endorsed, supported or approved by
+EO Charging or anyone connected with it. "EO", "EO Charging" and "EO Mini Pro 2" are used only to identify
+the charger this software works with, and belong to their respective owners.
+
+EV-Zero is an independent reimplementation. No OpenEO code is copied. Its knowledge of the charger's
+protocol, register sequences and field names was learned from the OpenEO project, whose licence is
+reproduced below. EV-Zero's Wi-Fi watchdog and SD card image builder (tools/image-builder/) are
+independent designs inspired by OpenEO's Wi-Fi health monitoring and its ready-to-flash SD card images
+(https://github.com/minceheid/openeo).
+
+-------------------------------------------------------------------------------
+OpenEO  -  https://github.com/minceheid/openeo
+-------------------------------------------------------------------------------
+MIT License
+
+Copyright (c)2025 mike@scott.land
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------------
+ESPHome native API definitions  -  https://github.com/esphome/esphome
+proto/api_subset.proto and proto/api_options.proto are derived from
+esphome/components/api/api.proto and api_options.proto at tag 2025.7.5, and the
+generated Go code under internal/esphome/apipb derives from them.
+-------------------------------------------------------------------------------
+Copyright (c) 2019 ESPHome
+ESPHome's LICENSE places its C/C++ runtime files under GPLv3 and "all other parts of this codebase"
+under the MIT licence; these .proto files are MIT. The MIT licence text is as above.
+
+-------------------------------------------------------------------------------
+Third-party Go modules (BSD-3-Clause unless stated)
+-------------------------------------------------------------------------------
+golang.org/x/crypto         Copyright 2009 The Go Authors.                       BSD-3-Clause
+golang.org/x/sys            Copyright 2009 The Go Authors.                       BSD-3-Clause
+google.golang.org/protobuf  Copyright 2018 The Go Authors.                       BSD-3-Clause
+github.com/flynn/noise      Copyright (c) 2015 Prime Directive, Inc.             BSD-3-Clause
+The full licence texts ship in each module's source and are reproduced in release archives
+(THIRD_PARTY_LICENSES, generated at release time).

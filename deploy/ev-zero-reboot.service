@@ -1,0 +1,22 @@
+# EV-Zero: started by ev-zero-reboot.path (SPEC §8.8). The process only removes the request file,
+# as user ev-zero; systemd itself then reboots cleanly because of SuccessAction=reboot. The reboot
+# stops ev-zero.service first, which sends duty 0 and saves state (SPEC §8.7).
+[Unit]
+Description=EV-Zero reboot requested from Home Assistant
+StartLimitIntervalSec=60
+StartLimitBurst=3
+SuccessAction=reboot
+
+[Service]
+Type=oneshot
+User=ev-zero
+Group=ev-zero
+ExecStart=/bin/rm -f /run/ev-zero/reboot-request
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=-/run/ev-zero

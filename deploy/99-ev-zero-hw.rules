@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# EV-Zero (SPEC §12.2): let the spi and gpio groups use the bridge's SPI device and the GPIO
+# chips. spidev0.1 and the CT front end's lines are deliberately not granted (SPEC §6.1).
+# TAG+="systemd" makes systemd create dev-spidev0.0.device and dev-gpiochip0.device once these
+# rules (and so the permissions) have been applied; ev-zero.service starts after them.
+SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660", TAG+="systemd"
+SUBSYSTEM=="spidev", KERNEL=="spidev0.0", GROUP="spi", MODE="0660", TAG+="systemd"

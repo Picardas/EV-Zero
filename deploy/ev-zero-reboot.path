@@ -1,0 +1,11 @@
+# EV-Zero: reboot when Home Assistant presses Restart (SPEC §8.8).
+# The daemon (user ev-zero) creates the file; only ev-zero and root can write in /run/ev-zero.
+[Unit]
+Description=EV-Zero reboot request from Home Assistant
+
+[Path]
+PathExists=/run/ev-zero/reboot-request
+Unit=ev-zero-reboot.service
+
+[Install]
+WantedBy=multi-user.target

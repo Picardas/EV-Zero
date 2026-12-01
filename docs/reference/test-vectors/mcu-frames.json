@@ -1,0 +1,270 @@
+{
+ "checksum": "sum of all ASCII bytes before the 2 checksum digits (INCLUDING the leading + / ! / ?) & 0xFF, as %02X uppercase; CR (0x0D) terminates every frame",
+ "requests": [
+  {
+   "name": "discover",
+   "payload": "1",
+   "wire": "+15C\r",
+   "wire_hex": "2b3135430d"
+  },
+  {
+   "name": "poll",
+   "addr": "0000ABCD",
+   "duty": 0,
+   "amps": 0.0,
+   "wire": "+00000ABCD000B5\r",
+   "wire_hex": "2b30303030304142434430303042350d"
+  },
+  {
+   "name": "poll",
+   "addr": "0000ABCD",
+   "duty": 100,
+   "amps": 6.0,
+   "wire": "+00000ABCD064BF\r",
+   "wire_hex": "2b30303030304142434430363442460d"
+  },
+  {
+   "name": "poll",
+   "addr": "0000ABCD",
+   "duty": 267,
+   "amps": 16.02,
+   "wire": "+00000ABCD10BC8\r",
+   "wire_hex": "2b30303030304142434431304243380d"
+  },
+  {
+   "name": "poll",
+   "addr": "0000ABCD",
+   "duty": 533,
+   "amps": 31.98,
+   "wire": "+00000ABCD215BD\r",
+   "wire_hex": "2b30303030304142434432313542440d"
+  },
+  {
+   "name": "poll",
+   "addr": "MOCK0001",
+   "duty": 0,
+   "amps": 0.0,
+   "wire": "+0MOCK0001000D6\r",
+   "wire_hex": "2b304d4f434b3030303130303044360d"
+  },
+  {
+   "name": "poll",
+   "addr": "MOCK0001",
+   "duty": 100,
+   "amps": 6.0,
+   "wire": "+0MOCK0001064E0\r",
+   "wire_hex": "2b304d4f434b3030303130363445300d"
+  },
+  {
+   "name": "poll",
+   "addr": "MOCK0001",
+   "duty": 267,
+   "amps": 16.02,
+   "wire": "+0MOCK000110BE9\r",
+   "wire_hex": "2b304d4f434b3030303131304245390d"
+  },
+  {
+   "name": "poll",
+   "addr": "MOCK0001",
+   "duty": 533,
+   "amps": 31.98,
+   "wire": "+0MOCK0001215DE\r",
+   "wire_hex": "2b304d4f434b3030303132313544450d"
+  }
+ ],
+ "replies": [
+  {
+   "name": "discover reply (real-board format, placeholder address)",
+   "wire_without_cr": "?0000ABCD09",
+   "payload": "0000ABCD",
+   "note": "board address = payload"
+  },
+  {
+   "name": "mock idle-plugged duty 0",
+   "request_duty": 0,
+   "wire_without_cr": "!14F2000001003540050000320A010000000000100000011A52151234567800003C000000000002",
+   "length_with_cr": 80,
+   "decoded": {
+    "firmware_version": 20,
+    "current_switch_setting": 15,
+    "control_pilot_voltage*": 512,
+    "charge_duty": 0,
+    "plug_present_voltage*": 256,
+    "live_voltage_raw": 852,
+    "neutral_voltage*": 5,
+    "daylight_detection*": 0,
+    "mains_frequency": 50,
+    "charger_state": 10,
+    "relay_state": 0,
+    "plug_state": 1,
+    "hub_duty_limit": 0,
+    "charge_duty_timer*": 0,
+    "station_uptime*": 1,
+    "charge_time*": 0,
+    "state_of_mains*": 0,
+    "cp_line_state*": 1,
+    "station_ID*": 1,
+    "random_value*": 165,
+    "max_current_raw": 533,
+    "persistent_id": 305419896,
+    "watchdog_current_raw": 0,
+    "watchdog_time_raw": 60,
+    "p1_current_x10": 0,
+    "p2_current_x10": 0,
+    "p3_current_x10": 0,
+    "eco_7_switch": 0,
+    "_derived": {
+     "voltage_V": 234.355,
+     "current_A": 0.0,
+     "power_W": 0.0,
+     "hub_duty_limit_A": 0.0,
+     "max_current_A": 31.98
+    }
+   }
+  },
+  {
+   "name": "mock charging duty 0x215",
+   "request_duty": 533,
+   "wire_without_cr": "!14F2002151003540051380320C112150000000200010011A52151234567800003C13800000002F",
+   "length_with_cr": 80,
+   "decoded": {
+    "firmware_version": 20,
+    "current_switch_setting": 15,
+    "control_pilot_voltage*": 512,
+    "charge_duty": 533,
+    "plug_present_voltage*": 256,
+    "live_voltage_raw": 852,
+    "neutral_voltage*": 5,
+    "daylight_detection*": 312,
+    "mains_frequency": 50,
+    "charger_state": 12,
+    "relay_state": 1,
+    "plug_state": 1,
+    "hub_duty_limit": 533,
+    "charge_duty_timer*": 0,
+    "station_uptime*": 2,
+    "charge_time*": 1,
+    "state_of_mains*": 0,
+    "cp_line_state*": 1,
+    "station_ID*": 1,
+    "random_value*": 165,
+    "max_current_raw": 533,
+    "persistent_id": 305419896,
+    "watchdog_current_raw": 0,
+    "watchdog_time_raw": 60,
+    "p1_current_x10": 312,
+    "p2_current_x10": 0,
+    "p3_current_x10": 0,
+    "eco_7_switch": 0,
+    "_derived": {
+     "voltage_V": 234.355,
+     "current_A": 31.2,
+     "power_W": 7311.876,
+     "hub_duty_limit_A": 31.98,
+     "max_current_A": 31.98
+    }
+   }
+  },
+  {
+   "name": "mock unplugged (synthetic: mock branch not reachable at runtime)",
+   "request_duty": 0,
+   "wire_without_cr": "!14F20000010035400500003206000000000000300000011A52151234567800003C0000000000F8",
+   "length_with_cr": 80,
+   "decoded": {
+    "firmware_version": 20,
+    "current_switch_setting": 15,
+    "control_pilot_voltage*": 512,
+    "charge_duty": 0,
+    "plug_present_voltage*": 256,
+    "live_voltage_raw": 852,
+    "neutral_voltage*": 5,
+    "daylight_detection*": 0,
+    "mains_frequency": 50,
+    "charger_state": 6,
+    "relay_state": 0,
+    "plug_state": 0,
+    "hub_duty_limit": 0,
+    "charge_duty_timer*": 0,
+    "station_uptime*": 3,
+    "charge_time*": 0,
+    "state_of_mains*": 0,
+    "cp_line_state*": 1,
+    "station_ID*": 1,
+    "random_value*": 165,
+    "max_current_raw": 533,
+    "persistent_id": 305419896,
+    "watchdog_current_raw": 0,
+    "watchdog_time_raw": 60,
+    "p1_current_x10": 0,
+    "p2_current_x10": 0,
+    "p3_current_x10": 0,
+    "eco_7_switch": 0,
+    "_derived": {
+     "voltage_V": 234.355,
+     "current_A": 0.0,
+     "power_W": 0.0,
+     "hub_duty_limit_A": 0.0,
+     "max_current_A": 31.98
+    }
+   }
+  },
+  {
+   "name": "mock mains fault (synthetic: mock branch not reachable at runtime)",
+   "request_duty": 533,
+   "wire_without_cr": "!14F20000010035400500003204010000000000400000111A52151234567800003C0000000000F9",
+   "length_with_cr": 80,
+   "decoded": {
+    "firmware_version": 20,
+    "current_switch_setting": 15,
+    "control_pilot_voltage*": 512,
+    "charge_duty": 0,
+    "plug_present_voltage*": 256,
+    "live_voltage_raw": 852,
+    "neutral_voltage*": 5,
+    "daylight_detection*": 0,
+    "mains_frequency": 50,
+    "charger_state": 4,
+    "relay_state": 0,
+    "plug_state": 1,
+    "hub_duty_limit": 0,
+    "charge_duty_timer*": 0,
+    "station_uptime*": 4,
+    "charge_time*": 0,
+    "state_of_mains*": 1,
+    "cp_line_state*": 1,
+    "station_ID*": 1,
+    "random_value*": 165,
+    "max_current_raw": 533,
+    "persistent_id": 305419896,
+    "watchdog_current_raw": 0,
+    "watchdog_time_raw": 60,
+    "p1_current_x10": 0,
+    "p2_current_x10": 0,
+    "p3_current_x10": 0,
+    "eco_7_switch": 0,
+    "_derived": {
+     "voltage_V": 234.355,
+     "current_A": 0.0,
+     "power_W": 0.0,
+     "hub_duty_limit_A": 0.0,
+     "max_current_A": 31.98
+    }
+   }
+  }
+ ],
+ "field_names_note": "* = field name from OpenEO; unused by EV-Zero. Offsets are into the payload (after the start char). The mock replies are synthetic records in the live board's 76-character format (the counters at offsets 35/39 depend on poll history).",
+ "negative": [
+  {
+   "wire": "?0000ABCDCA",
+   "expect": "reject: bad checksum (checksum computed without the leading ?)"
+  },
+  {
+   "wire": "?0000abcd09",
+   "expect": "reject: checksum mismatch (lowercase changes sum)"
+  },
+  {
+   "wire": "garbage?0000ABCD09",
+   "expect": "accept: validator scans forward to the first valid start char"
+  }
+ ]
+}

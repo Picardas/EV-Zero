@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: MIT
+
+package entities
+
+import (
+	"fmt"
+	"math"
+
+	"github.com/Picardas/ev-zero/internal/config"
+	"github.com/Picardas/ev-zero/internal/eoproto"
+	"github.com/Picardas/ev-zero/internal/esphome/apipb"
+	"github.com/Picardas/ev-zero/internal/model"
+)
+
+// Entity keys (SPEC §9.6): 0x1xxx config and control, 0x2xxx main sensors, 0x3xxx binary
+// sensors, 0x4xxx diagnostics.
+const (
+	KeyChargeMode          = 0x1001
+	KeyTimer1Enabled       = 0x1010
+	KeyTimer1Start         = 0x1011
+	KeyTimer1End           = 0x1012
+	KeyTimer2Enabled       = 0x1020
+	KeyTimer2Start         = 0x1021
+	KeyTimer2End           = 0x1022
+	KeyVoltageCorrection   = 0x1030
+	KeyResetBridge         = 0x1040
+	KeyRandomStartDelay    = 0x1050
+	KeyRestart             = 0x1060
+	KeyChargerState        = 0x2001
+	KeyChargingCurrent     = 0x2002
+	KeyMainsVoltage        = 0x2003
+	KeyChargingPower       = 0x2004
+	KeyMainsFrequency      = 0x2005
+	KeySessionEnergy       = 0x2006
+	KeyTotalEnergy         = 0x2007
+	KeyCableConnected      = 0x3001
+	KeyVehicleConnected    = 0x3002
+	KeyChargingActive      = 0x3003
+	KeyMainsFault          = 0x3004
+	KeyControllerConnected = 0x3005
+	KeyClockSynced         = 0x3006
+	KeyCPUTemperature      = 0x4001
+	KeyWiFiSignal          = 0x4002
+	KeyRS485Errors         = 0x4003
+	KeyFirmwareVersion     = 0x4004
+	KeyPilotCurrentLimit   = 0x4005
+	KeyWatchdogTimeout     = 0x4006
+	KeyWatchdogCurrent     = 0x4007
+	KeyHardwareMaxCurrent  = 0x4008
+	KeyStartDelayRemaining = 0x4009
+)
+
+var missing = State{Missing: true}
+
+func num(v float64) State  { return State{Num: v} }
+func flag(b bool) State    { return State{Bool: b} }
+func text(t string) State  { return State{Text: t} }
+func clock(m uint16) State { return State{Minute: m} }
+
+// board gates a value on controller_connected (SPEC §9.5).
+func board(f func(s *model.Snapshot) State) func(s *model.Snapshot) State {
+	return func(s *model.Snapshot) State {
+		if !s.ControllerConnected {
+			return missing
+		}
+		return f(s)
+	}
+}
+
+// extended gates on a record of at least 66 characters, phases on at least 76 (SPEC §9.5).
+func extended(f func(s *model.Snapshot) float64) func(s *model.Snapshot) State {
+	return board(func(s *model.Snapshot) State {
+		if !s.HasExtended {
+			return missing
+		}
+		return num(f(s))
+	})
+}
+
+func phases(f func(s *model.Snapshot) float64) func(s *model.Snapshot) State {
+	return board(func(s *model.Snapshot) State {
+		if !s.HasPhases {
+			return missing
+		}
+		return num(f(s))
+	})
+}
+
+func boardNum(f func(s *model.Snapshot) float64) func(s *model.Snapshot) State {
+	return board(func(s *model.Snapshot) State { return num(f(s)) })
+}
+
+func boardFlag(pred func(uint8) bool) func(s *model.Snapshot) State {
+	return board(func(s *model.Snapshot) State { return flag(pred(s.ChargerState)) })
+}
+
+func timerEnabled(i int) func(s *model.Snapshot) State {
+	return func(s *model.Snapshot) State { return flag(s.Settings.Timers[i].Enabled) }
+}
+
+func timerStart(i int) func(s *model.Snapshot) State {
+	return func(s *model.Snapshot) State { return clock(s.Settings.Timers[i].Start) }
+}
+
+func timerEnd(i int) func(s *model.Snapshot) State {
+	return func(s *model.Snapshot) State { return clock(s.Settings.Timers[i].End) }
+}
+
+// table is SPEC §9.6, in that order. Adding an entity takes one row plus a Snapshot field.
+var table = []Entity{
+	{Key: KeyChargeMode, Platform: Select, Name: "Charge Mode", ObjectID: "charge_mode", Icon: "mdi:ev-station",
+		Options: []string{"Off", "On", "Timer"},
+		get:     func(s *model.Snapshot) State { return text(s.Settings.Mode.String()) }},
+	{Key: KeyTimer1Enabled, Platform: Switch, Name: "Timer 1 Enabled", ObjectID: "timer_1_enabled", Icon: "mdi:clock-outline",
+		Category: CatConfig, get: timerEnabled(0)},
+	{Key: KeyTimer1Start, Platform: Time, Name: "Timer 1 Start", ObjectID: "timer_1_start", Icon: "mdi:clock-start",
+		Category: CatConfig, get: timerStart(0)},
+	{Key: KeyTimer1End, Platform: Time, Name: "Timer 1 End", ObjectID: "timer_1_end", Icon: "mdi:clock-end",
+		Category: CatConfig, get: timerEnd(0)},
+	{Key: KeyTimer2Enabled, Platform: Switch, Name: "Timer 2 Enabled", ObjectID: "timer_2_enabled", Icon: "mdi:clock-outline",
+		Category: CatConfig, get: timerEnabled(1)},
+	{Key: KeyTimer2Start, Platform: Time, Name: "Timer 2 Start", ObjectID: "timer_2_start", Icon: "mdi:clock-start",
+		Category: CatConfig, get: timerStart(1)},
+	{Key: KeyTimer2End, Platform: Time, Name: "Timer 2 End", ObjectID: "timer_2_end", Icon: "mdi:clock-end",
+		Category: CatConfig, get: timerEnd(1)},
+	{Key: KeyVoltageCorrection, Platform: Number, Name: "Mains Voltage Correction", ObjectID: "mains_voltage_correction",
+		Icon: "mdi:sine-wave", Unit: "%", Category: CatConfig,
+		Min: config.VoltageCorrMin, Max: config.VoltageCorrMax, Step: 0.1, Mode: apipb.NumberMode_NUMBER_MODE_BOX,
+		get: func(s *model.Snapshot) State { return num(s.Settings.VoltageCorrection) }},
+	{Key: KeyResetBridge, Platform: Button, Name: "Reset RS485 Bridge", ObjectID: "reset_rs485_bridge", Icon: "mdi:restart",
+		DeviceClass: "restart", Category: CatDiag},
+	{Key: KeyChargerState, Platform: TextSensor, Name: "Charger State", ObjectID: "charger_state", Icon: "mdi:ev-plug-type2",
+		get: board(func(s *model.Snapshot) State { return text(eoproto.StateName(s.ChargerState)) })},
+	{Key: KeyChargingCurrent, Platform: Sensor, Name: "Charging Current", ObjectID: "charging_current",
+		Unit: "A", DeviceClass: "current", StateClass: SCMeasurement, Decimals: 1,
+		get: phases(func(s *model.Snapshot) float64 { return s.CurrentA })},
+	{Key: KeyMainsVoltage, Platform: Sensor, Name: "Mains Voltage", ObjectID: "mains_voltage",
+		Unit: "V", DeviceClass: "voltage", StateClass: SCMeasurement, Decimals: 1,
+		get: boardNum(func(s *model.Snapshot) float64 { return s.VoltageV })},
+	{Key: KeyChargingPower, Platform: Sensor, Name: "Charging Power", ObjectID: "charging_power",
+		Unit: "W", DeviceClass: "power", StateClass: SCMeasurement, Decimals: 0,
+		get: phases(func(s *model.Snapshot) float64 { return s.PowerW })},
+	{Key: KeyMainsFrequency, Platform: Sensor, Name: "Mains Frequency", ObjectID: "mains_frequency",
+		Unit: "Hz", DeviceClass: "frequency", StateClass: SCMeasurement, Decimals: 0,
+		get: boardNum(func(s *model.Snapshot) float64 { return float64(s.FrequencyHz) })},
+	{Key: KeySessionEnergy, Platform: Sensor, Name: "Session Energy", ObjectID: "session_energy",
+		Unit: "kWh", DeviceClass: "energy", StateClass: SCTotal, Decimals: 3,
+		get: func(s *model.Snapshot) State { return num(s.SessionKWh) }},
+	{Key: KeyTotalEnergy, Platform: Sensor, Name: "Total Energy", ObjectID: "total_energy",
+		Unit: "kWh", DeviceClass: "energy", StateClass: SCTotalIncreasing, Decimals: 3,
+		get: func(s *model.Snapshot) State { return num(s.TotalKWh) }},
+	{Key: KeyCableConnected, Platform: BinarySensor, Name: "Cable Connected", ObjectID: "cable_connected",
+		DeviceClass: "plug", get: boardFlag(eoproto.CableConnected)},
+	{Key: KeyVehicleConnected, Platform: BinarySensor, Name: "Vehicle Connected", ObjectID: "vehicle_connected",
+		Icon: "mdi:car-electric", DeviceClass: "connectivity", get: boardFlag(eoproto.VehicleConnected)},
+	{Key: KeyChargingActive, Platform: BinarySensor, Name: "Charging Active", ObjectID: "charging_active",
+		DeviceClass: "battery_charging", get: boardFlag(eoproto.Charging)},
+	{Key: KeyMainsFault, Platform: BinarySensor, Name: "Mains Fault", ObjectID: "mains_fault",
+		DeviceClass: "problem", get: boardFlag(eoproto.MainsFault)},
+	{Key: KeyControllerConnected, Platform: BinarySensor, Name: "Controller Connected", ObjectID: "controller_connected",
+		DeviceClass: "connectivity", Category: CatDiag,
+		get: func(s *model.Snapshot) State { return flag(s.ControllerConnected) }},
+	{Key: KeyClockSynced, Platform: BinarySensor, Name: "Clock Synced", ObjectID: "clock_synced", Icon: "mdi:clock-check",
+		DeviceClass: "connectivity", Category: CatDiag,
+		get: func(s *model.Snapshot) State { return flag(s.ClockTrusted) }}, // clock trust (SPEC §8.1.1)
+	{Key: KeyCPUTemperature, Platform: Sensor, Name: "CPU Temperature", ObjectID: "cpu_temperature",
+		Unit: "°C", DeviceClass: "temperature", StateClass: SCMeasurement, Decimals: 1, Category: CatDiag, Slow: true,
+		get: func(s *model.Snapshot) State {
+			if !s.CPUTempOK {
+				return missing
+			}
+			return num(s.CPUTempC)
+		}},
+	{Key: KeyWiFiSignal, Platform: Sensor, Name: "WiFi Signal", ObjectID: "wifi_signal",
+		Unit: "dBm", DeviceClass: "signal_strength", StateClass: SCMeasurement, Decimals: 0, Category: CatDiag, Slow: true,
+		get: func(s *model.Snapshot) State {
+			if !s.RSSIOK {
+				return missing
+			}
+			return num(s.RSSIdBm)
+		}},
+	{Key: KeyRS485Errors, Platform: Sensor, Name: "RS485 Errors", ObjectID: "rs485_errors", Icon: "mdi:alert-circle-outline",
+		StateClass: SCTotalIncreasing, Decimals: 0, Category: CatDiag,
+		get: func(s *model.Snapshot) State { return num(float64(s.RS485Errors)) }},
+	{Key: KeyFirmwareVersion, Platform: TextSensor, Name: "EO Firmware Version", ObjectID: "eo_firmware_version", Icon: "mdi:chip",
+		Category: CatDiag,
+		get:      board(func(s *model.Snapshot) State { return text(fmt.Sprintf("0x%02X", s.FirmwareVersion)) })},
+	{Key: KeyPilotCurrentLimit, Platform: Sensor, Name: "Pilot Current Limit", ObjectID: "pilot_current_limit",
+		Icon: "mdi:current-ac", Unit: "A", DeviceClass: "current", StateClass: SCMeasurement, Decimals: 1, Category: CatDiag,
+		get: boardNum(func(s *model.Snapshot) float64 { return float64(s.HubDutyLimit) * config.AmpsPerDutyStep })},
+	{Key: KeyWatchdogTimeout, Platform: Sensor, Name: "Watchdog Timeout", ObjectID: "watchdog_timeout", Icon: "mdi:timer-sand",
+		Decimals: 0, Category: CatDiag,
+		get: extended(func(s *model.Snapshot) float64 { return float64(s.WatchdogTime) })},
+	{Key: KeyWatchdogCurrent, Platform: Sensor, Name: "Watchdog Current", ObjectID: "watchdog_current", Icon: "mdi:shield-alert",
+		Decimals: 0, Category: CatDiag,
+		get: extended(func(s *model.Snapshot) float64 { return float64(s.WatchdogCurrent) })},
+	{Key: KeyHardwareMaxCurrent, Platform: Sensor, Name: "Hardware Max Current", ObjectID: "hardware_max_current",
+		Icon: "mdi:current-ac", Unit: "A", DeviceClass: "current", Decimals: 1, Category: CatDiag,
+		get: extended(func(s *model.Snapshot) float64 { return float64(s.MaxCurrentRaw) * config.AmpsPerDutyStep })},
+	{Key: KeyRandomStartDelay, Platform: Switch, Name: "Randomised Start Delay", ObjectID: "randomised_start_delay",
+		Icon: "mdi:shuffle-variant", Category: CatConfig,
+		get: func(s *model.Snapshot) State { return flag(s.Settings.RandomStartDelay) }},
+	{Key: KeyStartDelayRemaining, Platform: Sensor, Name: "Start Delay Remaining", ObjectID: "start_delay_remaining",
+		Icon: "mdi:timer-outline", Unit: "s", DeviceClass: "duration", StateClass: SCMeasurement, Decimals: 0, Category: CatDiag,
+		get: func(s *model.Snapshot) State {
+			if !s.StartDelayPending {
+				return num(0)
+			}
+			return num(math.Ceil(s.StartDelayRemaining.Seconds())) // never shows 0 while pending
+		}},
+	// Reboots the Pi, as ESPHome's restart button does (SPEC §8.8).
+	{Key: KeyRestart, Platform: Button, Name: "Restart", ObjectID: "restart", Icon: "mdi:restart",
+		DeviceClass: "restart", Category: CatConfig},
+}

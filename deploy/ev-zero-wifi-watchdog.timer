@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+# EV-Zero periodic timer for the local-gateway Wi-Fi connectivity watchdog (SPEC §12.5).
+# The first check runs 3 min after boot, then 2 min after the previous run ends (OnUnitInactiveSec,
+# so a long run never makes the next one start early). In an outage, level 1 runs at check 3, level 2
+# at check 6 and the level 2.5 brcmfmac driver reset at check 9; the first reboot is considered from
+# check 12, about 28-29 min into an outage (about 31 min of uptime if disconnected from boot).
+[Unit]
+Description=Run EV-Zero Wi-Fi connectivity watchdog periodically
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=2min
+AccuracySec=15s
+Unit=ev-zero-wifi-watchdog.service
+
+[Install]
+WantedBy=timers.target

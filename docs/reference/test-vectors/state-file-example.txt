@@ -1,0 +1,10 @@
+version=1
+mode=Off
+t1_enabled=1
+t1_start=425
+t1_end=480
+t2_enabled=1
+t2_start=720
+t2_end=780
+voltage_correction=77.80
+energy_total_kwh=0.003731

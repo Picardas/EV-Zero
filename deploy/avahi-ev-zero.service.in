@@ -1,0 +1,18 @@
+<?xml version="1.0" standalone='no'?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- EV-Zero mDNS advertisement (SPEC §9.8). install.sh fills @VERSION@ and @MAC@. -->
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name>ev-zero</name>
+  <service>
+    <type>_esphomelib._tcp</type>
+    <port>6053</port>
+    <txt-record>friendly_name=EO Mini Pro 2</txt-record>
+    <txt-record>version=@VERSION@</txt-record>
+    <txt-record>mac=@MAC@</txt-record>
+    <txt-record>platform=LINUX</txt-record>
+    <txt-record>board=eo-mini-pro-2</txt-record>
+    <txt-record>network=wifi</txt-record>
+    <txt-record>api_encryption=Noise_NNpsk0_25519_ChaChaPoly_SHA256</txt-record>
+  </service>
+</service-group>

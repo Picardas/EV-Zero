@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MIT
+# EV-Zero local-gateway Wi-Fi connectivity watchdog (SPEC §12.5).
+# Inspired by OpenEO's Wi-Fi health monitoring (https://github.com/minceheid/openeo); independently
+# implemented. It never contacts the internet. install.sh writes its settings to the drop-in
+# ev-zero-wifi-watchdog.service.d/10-ev-zero.conf (WATCHDOG_ALLOW_REBOOT, WATCHDOG_TARGET).
+[Unit]
+Description=EV-Zero local-gateway Wi-Fi connectivity watchdog
+# Not network-online.target: the watchdog must also run, and repair, while the network is down.
+After=NetworkManager.service dbus.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/share/ev-zero/ev-zero-wifi-watchdog.sh
+# The script stops optional steps after WATCHDOG_RUN_BUDGET_SEC (default 100 s); every call is
+# bounded, so a run, including the repairs that ignore the budget, ends well inside this.
+TimeoutStartSec=180s
+# On SIGTERM (a stop, a start timeout or shutdown) the script turns the radio back on and rebinds
+# the brcmfmac SDIO functions if it was interrupted with them off; those repairs are bounded below this.
+TimeoutStopSec=45s
+# 143 = exited on SIGTERM after those repairs (for example when its own reboot stops the unit).
+SuccessExitStatus=143
+RuntimeDirectory=ev-zero-wifi-watchdog
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0700
+StateDirectory=ev-zero-wifi-watchdog
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+# Do NOT add ProtectKernelTunables=yes: it makes /sys read-only, and level 2.5 resets the Wi-Fi
+# driver by writing to /sys/bus/sdio/drivers/brcmfmac/{unbind,bind}.
+StandardOutput=journal
+StandardError=journal

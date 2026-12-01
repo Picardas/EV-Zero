@@ -1,0 +1,147 @@
+# EV-Zero control socket transcript (daemon --mock, fresh state). One request per connection; request bytes shown with \n.
+# Format: >>> request (repr)  then the exact reply bytes. The CLI client sends argv joined by single spaces + "\n".
+# Host-dependent lines (version, clock, cpu_temp, wifi_rssi) and energy values vary between runs.
+
+>>> 'status\n'
+version:            0.0.0-dev
+mode:               Off
+desired_charging:   no
+applied_charging:   no
+clock_synced:       no
+clock_last_sync:    none this boot
+timer_1:            disabled (00:30 - 04:30)
+timer_2:            disabled (00:00 - 00:00)
+controller:         connected (addr=0000ABCD, len=76)
+charger_state:      6 (idle)
+pilot_duty:         100.0 % (0x3E8)
+hub_duty_limit:     0x000 (~0.0 A)
+hw_max_current:     0x215 (~32.0 A, switch=0xF)
+voltage:            241.2 V (correction=77.8%)
+current:            0.0 A
+power:              0.0 W
+frequency:          50 Hz
+session_energy:     0.000 kWh
+energy_total:       0.000 kWh
+rs485_errors:       0
+firmware_version:   0x53
+watchdog:           cur=0x000 time=0xA60
+cpu_temp:           -
+wifi_rssi:          -
+start_delay:        on (none pending)
+api_sessions:       0
+
+>>> 'timer\n'
+OK mode=Timer
+
+>>> 't1 on 23:30 06:15\n'
+OK timer updated
+
+>>> 't2 on 12:00 13:00\n'
+OK timer updated
+
+>>> 't1 off\n'
+OK timer updated
+
+>>> 't1 on\n'
+OK timer updated
+
+>>> 't1 on 7:5 8:00\n'
+OK timer updated
+
+>>> 't1 on 24:00 01:00\n'
+ERR invalid HH:MM
+
+>>> 't1 on 23:59 00:00x\n'
+ERR invalid HH:MM
+
+>>> 't2 on 10:00\n'
+ERR usage: t1|t2 on|off [HH:MM HH:MM]
+
+>>> 't2 maybe\n'
+ERR usage: t1|t2 on|off [HH:MM HH:MM]
+
+>>> 't1\n'
+ERR unknown command (try: status, off, on, timer, reset, t1, t2)
+
+>>> 'STATUS\n'
+ERR unknown command (try: status, off, on, timer, reset, t1, t2)
+
+>>> 'on extra\n'
+ERR unknown command (try: status, off, on, timer, reset, t1, t2)
+
+>>> 'status\r\n'
+version:            0.0.0-dev
+mode:               Timer
+desired_charging:   yes
+applied_charging:   no
+clock_synced:       no
+clock_last_sync:    none this boot
+timer_1:            enabled (07:05 - 08:00)
+timer_2:            enabled (12:00 - 13:00)
+controller:         connected (addr=0000ABCD, len=76)
+charger_state:      6 (idle)
+pilot_duty:         100.0 % (0x3E8)
+hub_duty_limit:     0x000 (~0.0 A)
+hw_max_current:     0x215 (~32.0 A, switch=0xF)
+voltage:            241.2 V (correction=77.8%)
+current:            0.0 A
+power:              0.0 W
+frequency:          50 Hz
+session_energy:     0.000 kWh
+energy_total:       0.000 kWh
+rs485_errors:       0
+firmware_version:   0x53
+watchdog:           cur=0x000 time=0xA60
+cpu_temp:           -
+wifi_rssi:          -
+start_delay:        on (none pending)
+api_sessions:       0
+
+>>> 'on\n'
+OK mode=On
+
+>>> 'reset\n'
+OK bridge reset
+
+>>> 'off\n'
+OK mode=Off
+
+>>> 'delay off\n'
+OK start delay off
+
+>>> 'delay on\n'
+OK start delay on
+
+>>> 'delay maybe\n'
+ERR unknown command (try: status, off, on, timer, reset, t1, t2)
+
+>>> 'reboot\n'
+ERR unknown command (try: status, off, on, timer, reset, t1, t2)
+
+>>> 'status\n'
+version:            0.0.0-dev
+mode:               Off
+desired_charging:   no
+applied_charging:   no
+clock_synced:       no
+clock_last_sync:    none this boot
+timer_1:            enabled (07:05 - 08:00)
+timer_2:            enabled (12:00 - 13:00)
+controller:         connected (addr=0000ABCD, len=76)
+charger_state:      6 (idle)
+pilot_duty:         100.0 % (0x3E8)
+hub_duty_limit:     0x000 (~0.0 A)
+hw_max_current:     0x215 (~32.0 A, switch=0xF)
+voltage:            241.0 V (correction=77.8%)
+current:            0.0 A
+power:              0.0 W
+frequency:          50 Hz
+session_energy:     0.000 kWh
+energy_total:       0.000 kWh
+rs485_errors:       0
+firmware_version:   0x53
+watchdog:           cur=0x000 time=0xA60
+cpu_temp:           -
+wifi_rssi:          -
+start_delay:        on (none pending)
+api_sessions:       0

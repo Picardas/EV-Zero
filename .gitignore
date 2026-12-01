@@ -1,0 +1,29 @@
+# Private working files, never published (SPEC §15.3)
+/Refs/
+/refs/
+/local/
+*.key
+noise.key
+/state
+**/state.tmp.*
+/identity
+**/identity.tmp.*
+
+# Build output and toolchains
+/build/
+/tools/.zig/
+/tools/.go/
+
+# Editor, OS and interpreter debris
+.DS_Store
+**/__pycache__/
+*.pyc
+
+# Image builder configs (contain Wi-Fi PSK / passwords / Noise key) and build artifacts
+/tools/image-builder/*.conf
+/tools/image-builder/out/
+/tools/image-builder/cache/
+/tools/image-builder/work/
+*.img
+*.img.xz
+*.nmconnection
