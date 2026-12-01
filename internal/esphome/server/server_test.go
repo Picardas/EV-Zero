@@ -103,8 +103,8 @@ func TestHelloDeviceInfoListEntities(t *testing.T) {
 		}
 		keys[key] = true
 	}
-	if len(keys) != 33 {
-		t.Fatalf("listed %d entities, want 33", len(keys))
+	if len(keys) != 34 {
+		t.Fatalf("listed %d entities, want 34", len(keys))
 	}
 
 	c.send(&apipb.PingRequest{})
@@ -142,8 +142,8 @@ func TestSubscribeAndCommands(t *testing.T) {
 	other := e.connectHello()
 	states := c.subscribe()
 	other.subscribe()
-	if len(states) != 31 {
-		t.Fatalf("%d states, want 31", len(states))
+	if len(states) != 32 {
+		t.Fatalf("%d states, want 32", len(states))
 	}
 	if m := states[entities.KeyChargeMode].(*apipb.SelectStateResponse); m.State != "Off" || m.MissingState {
 		t.Fatalf("charge mode %v", m)
@@ -222,7 +222,7 @@ func TestSubscribeAndCommands(t *testing.T) {
 		t.Fatalf("restart: %v", cmds)
 	}
 	// Subscribing again re-sends everything.
-	if got := c.subscribe(); len(got) != 31 {
+	if got := c.subscribe(); len(got) != 32 {
 		t.Fatal("re-subscribe")
 	}
 }
@@ -253,11 +253,12 @@ func TestPushPolicy(t *testing.T) {
 	// Booleans and text go at once, even within the sensor interval.
 	upd(func(s *model.Snapshot) { s.ChargerState = 9; s.VoltageV = 243 })
 	got := map[uint32]proto.Message{}
-	for i := 0; i < 3; i++ { // charger_state, cable_connected, vehicle_connected
+	for i := 0; i < 4; i++ { // charger_state, cable_connected, vehicle_connected, status
 		m := c.must(time.Second)
 		got[stateKey(t, m)] = m
 	}
 	if got[entities.KeyChargerState].(*apipb.TextSensorStateResponse).State != "car-connected-start" ||
+		got[entities.KeyStatus].(*apipb.TextSensorStateResponse).State != "Plugged in · charging off" ||
 		!got[entities.KeyCableConnected].(*apipb.BinarySensorStateResponse).State ||
 		!got[entities.KeyVehicleConnected].(*apipb.BinarySensorStateResponse).State {
 		t.Fatalf("got %v", got)
@@ -266,7 +267,7 @@ func TestPushPolicy(t *testing.T) {
 	// Missing transitions are immediate, even for rate-limited sensors.
 	upd(func(s *model.Snapshot) { s.ControllerConnected = false })
 	missing := 0
-	for i := 0; i < 15; i++ { // 14 board-derived entities + controller_connected
+	for i := 0; i < 16; i++ { // 14 board-derived entities, controller_connected and status
 		m := c.must(time.Second)
 		if f := m.ProtoReflect().Descriptor().Fields().ByName("missing_state"); f != nil && m.ProtoReflect().Get(f).Bool() {
 			missing++

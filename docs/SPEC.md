@@ -903,7 +903,7 @@ hand-maintained ID table.
   - watchdog_* and hardware_max_current when it is shorter than 66;
   - charging_current and charging_power when it is shorter than 76.
 - **Never missing:** the energy totals, rs485_errors, controller_connected, clock_synced,
-  start_delay_remaining and the config entities.
+  start_delay_remaining, status and the config entities.
 
 ### 9.6 Entities
 
@@ -947,8 +947,32 @@ is diagnostic.
 | 0x1050 | switch | Randomised Start Delay | randomised_start_delay | mdi:shuffle-variant | | | | | 1 | §8.2.1, default on |
 | 0x4009 | sensor | Start Delay Remaining | start_delay_remaining | mdi:timer-outline | s | duration | measurement | 0 | 2 | 0 when no delay is pending |
 | 0x1060 | button | Restart | restart | mdi:restart | | restart | | | 1 | Reboots the Pi (§8.8), as ESPHome's restart button |
+| 0x2008 | text_sensor | Status | status | mdi:ev-station | | | | | | §9.6.1 |
 
-That is 33 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
+That is 34 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
+
+#### 9.6.1 Status
+
+**Status** says in one line what the charger is doing, for a dashboard. It is worked out from the Snapshot
+each time a state is pushed, and the first row that applies wins:
+
+| When | Status |
+|---|---|
+| controller_connected is 0 | `Controller not answering` |
+| mains_fault | `Mains fault` |
+| charging_active | `Charging` |
+| vehicle_connected, mode Off | `Plugged in · charging off` |
+| vehicle_connected, randomised start delay pending | `Plugged in · starts within N min` (rounded up, at least 1) |
+| vehicle_connected, Timer, not desired, clock not trusted | `Plugged in · waiting for clock` (the boot grace, §8.1.1) |
+| vehicle_connected, Timer, not desired | `Plugged in · charges from HH:MM`: the enabled timer that starts soonest from now, across midnight, skipping start == end; `Plugged in · no timers on` if none |
+| vehicle_connected, charger_state 13–14 | `Plugged in · charge complete` |
+| vehicle_connected, current applied | `Plugged in · waiting for car` |
+| vehicle_connected | `Plugged in` |
+| cable_connected | `Cable connected` |
+| otherwise | `Ready` |
+
+Status is never missing, so it can say the board is lost. The current, power and energy are left to their own
+sensors, so Status only changes when the situation does (or each minute of a start delay).
 
 ### 9.7 DeviceInfoResponse
 
@@ -1506,7 +1530,7 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 | cmd/ev-zero (MAC, §9.7) | Resolution order permanent → saved → current → eth0 → none; only a permanent address is saved; a changed permanent address logs the WRN and is saved; with no MAC, port 6053 accepts and closes connections until one is found, then serves; the address in use never changes mid-run; `--mock` leaves the identity file alone. |
 | esphome/noise | Deterministic vector byte for byte (injected RNG). Interop with a flynn/noise initiator. Reject bytes. |
 | esphome/server | Each message type. Unknown-field tolerance. Oversize frames. Session and handshake limits. Backoff. Keepalive ping and close, using a fake clock. Log forwarding: level filtering, missed-line buffer (fills only while no subscriber is connected; replay order; timestamp prefix; drop summary; no duplicates across reconnects; byte and line caps). |
-| esphome/entities | 33 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. |
+| esphome/entities | 34 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. |
 | esphome/server (reboot) | A Restart press from a Noise client reaches the controller as Reboot naming the client IP, and pushes nothing |
 | controller (reboot, §8.8) | With an injected Rebooter, never a real one: strict order (duty-0 tick sent and logged, then save, then request); repeat presses ignored while pending; request error lifts the hold; 60 s timeout withdraws the request and lifts the hold; never after shutdown has begun; uptime guard; no Rebooter; board offline. The hold forces 0 at once and keeps a pending start delay. |
 | reboot | Request creates a 0600 file, accepts an existing one, does not follow a symlink; Cancel tolerates a missing file |
@@ -1528,7 +1552,7 @@ None of them may panic, and none may allocate without bound.
 
 The tests start the daemon in-process with the mock backend on `127.0.0.1:0`. A Go test client (a flynn/noise
 initiator) runs:
-- handshake, Hello, DeviceInfo, ListEntities (all 33 checked), subscribe;
+- handshake, Hello, DeviceInfo, ListEntities (all 34 checked), subscribe;
 - every command, asserting the state pushes and the persisted state;
 - the plaintext probe, a wrong key, an oversize frame, a 4th session;
 - log streaming: subscribe, receive live lines; disconnect, trigger events, reconnect, receive them replayed once;
@@ -1626,7 +1650,7 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | # | Test | Pass if |
 |---|---|---|
 | 1 | `ev-zero probe`, with nothing else using the board | Full 76-char record decoded; values plausible. Pilot duty shows 100 % at idle. |
-| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 33 entities, defaults as in §8.2, RSS within the §2.4 budget |
+| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 34 entities, defaults as in §8.2, RSS within the §2.4 budget |
 | 3 | `ev-zero status` while idle for 10 min | `rs485_errors` stable, no reconnects, no SIGSYS in the journal |
 | 4 | Set mode On with the car plugged in | State 12; `charge_duty` 0x215; about 32 A; power and energy accrue. Switching Off brings the current below 1 A within 10 s. |
 | 5 | `systemctl stop ev-zero` mid-charge | Current below 1 A within 10 s; journal shows "board confirmed duty 0" |

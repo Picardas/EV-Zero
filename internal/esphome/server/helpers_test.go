@@ -380,7 +380,7 @@ func (c *client) subscribe() map[uint32]proto.Message {
 	c.t.Helper()
 	c.send(&apipb.SubscribeStatesRequest{})
 	got := map[uint32]proto.Message{}
-	for len(got) < 31 {
+	for len(got) < 32 {
 		m := c.must(2 * time.Second)
 		got[stateKey(c.t, m)] = m
 	}

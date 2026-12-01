@@ -36,8 +36,8 @@ limited by law.
 - **Modes:** Off, On and Timer, with two daily timers that can cross midnight.
 - **Randomised start delay:** 0–600 s on timer starts, on by default, with a switch to turn it off.
 - **Runs locally:** timers keep working when Home Assistant or the network is down.
-- **Home Assistant integration** via the built-in ESPHome integration: current, voltage, power, energy, charger
-  state, diagnostics and a Restart button that reboots the Pi.
+- **Home Assistant integration** via the built-in ESPHome integration: a Status line saying what the charger is
+  doing, current, voltage, power, energy, charger state, diagnostics and a Restart button that reboots the Pi.
 - **Encrypted connection only:** Noise with a pre-shared key. There is no web server and no outbound
   connections apart from NTP.
 - **Designed to command 0 A** on faults, communication loss, shutdown and crashes.

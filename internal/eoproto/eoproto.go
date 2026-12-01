@@ -363,15 +363,17 @@ var stateNames = [...]string{
 
 // charger_state codes used by the predicates (SPEC §7.5).
 const (
-	StateMainsFaultStart = 3
-	StateMainsFault      = 4
-	StatePlugPresent     = 7
-	StateCarConnected    = 9
-	StateChargingStart   = 11
-	StateCharging        = 12
-	StateChargeSuspended = 16
-	StateUnknown         = 17
-	StateChargePaused    = 18
+	StateMainsFaultStart     = 3
+	StateMainsFault          = 4
+	StatePlugPresent         = 7
+	StateCarConnected        = 9
+	StateChargingStart       = 11
+	StateCharging            = 12
+	StateChargeCompleteStart = 13
+	StateChargeComplete      = 14
+	StateChargeSuspended     = 16
+	StateUnknown             = 17
+	StateChargePaused        = 18
 )
 
 // StateName returns the charger_state name (SPEC §7.5); unknown codes give "unknown".
@@ -394,6 +396,9 @@ func VehicleConnected(s uint8) bool {
 
 // Charging reports states 11–12 (charging_active).
 func Charging(s uint8) bool { return s == StateChargingStart || s == StateCharging }
+
+// ChargeComplete reports states 13–14: the car has finished charging.
+func ChargeComplete(s uint8) bool { return s == StateChargeCompleteStart || s == StateChargeComplete }
 
 // MainsFault reports states 3–4.
 func MainsFault(s uint8) bool { return s == StateMainsFaultStart || s == StateMainsFault }

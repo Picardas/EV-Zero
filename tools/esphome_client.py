@@ -38,8 +38,8 @@ MOCK_MAC = "02:00:00:00:00:01"
 PROLOGUE = b"NoiseAPIInit\x00\x00"
 PROTOCOL = b"Noise_NNpsk0_25519_ChaChaPoly_SHA256"
 PROBE_REPLY = b"\x01\x00\x14\x01Encryption required"
-N_ENTITIES = 33
-N_STATEFUL = 31  # every entity but the two buttons
+N_ENTITIES = 34
+N_STATEFUL = 32  # every entity but the two buttons
 # This client never presses a button: it may be pointed at a real charger, and 0x1060 reboots it.
 
 # Message IDs from the ESPHome 2025.7.5 api.proto (looked up independently of EV-Zero).
@@ -51,7 +51,7 @@ SWITCH_CMD, NUMBER_CMD, SELECT_CMD, BUTTON_CMD, TIME_CMD = 33, 51, 54, 62, 105
 LIST_TYPES = {12: "binary_sensor", 16: "sensor", 17: "switch", 18: "text_sensor", 49: "number",
               52: "select", 61: "button", 103: "time"}
 STATE_TYPES = {21, 25, 26, 27, 50, 53, 104}
-WANT_PLATFORMS = {"select": 1, "switch": 3, "time": 4, "number": 1, "button": 2, "text_sensor": 2,
+WANT_PLATFORMS = {"select": 1, "switch": 3, "time": 4, "number": 1, "button": 2, "text_sensor": 3,
                   "sensor": 14, "binary_sensor": 6}
 KEY_CHARGE_MODE, KEY_TIMER2_ENABLED, KEY_TIMER2_START = 0x1001, 0x1020, 0x1021
 

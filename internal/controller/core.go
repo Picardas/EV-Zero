@@ -92,6 +92,7 @@ type Core struct {
 	everChanged      bool
 	lastChange       time.Time
 	clockTrusted     bool
+	minute           int  // local minute of day from the last Plan
 	hold             bool // reboot pending: duty 0 (SPEC §8.8)
 
 	prevTimerDesired bool
@@ -174,7 +175,7 @@ func (c *Core) drawDelay(now time.Time) {
 
 // Plan runs SPEC §8.1 steps 2–4 and returns the duty to send this tick.
 func (c *Core) Plan(in Inputs) uint16 {
-	c.clockTrusted = in.ClockTrusted
+	c.clockTrusted, c.minute = in.ClockTrusted, in.Minute
 	mode := c.s.Mode
 	switch mode {
 	case model.ModeOn:
@@ -351,6 +352,7 @@ func (c *Core) Snapshot(now time.Time) model.Snapshot {
 		Desired:             c.desired,
 		Applied:             c.applied,
 		ClockTrusted:        c.clockTrusted,
+		Minute:              c.minute,
 		StartDelayPending:   c.delayPending,
 		StartDelayRemaining: c.delayLeft,
 		ControllerConnected: c.connected,

@@ -85,8 +85,8 @@ var stateClassNames = map[apipb.SensorStateClass]string{
 // TestTableMatchesSpec checks every attribute against SPEC §9.6 (SPEC §13.1).
 func TestTableMatchesSpec(t *testing.T) {
 	rows := specTable(t)
-	if len(rows) != 33 || len(All()) != 33 {
-		t.Fatalf("spec rows %d, table %d; want 33", len(rows), len(All()))
+	if len(rows) != 34 || len(All()) != 34 {
+		t.Fatalf("spec rows %d, table %d; want 34", len(rows), len(All()))
 	}
 	seen := map[uint32]bool{}
 	for i, r := range rows {

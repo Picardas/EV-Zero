@@ -33,6 +33,7 @@ const (
 	KeyMainsFrequency      = 0x2005
 	KeySessionEnergy       = 0x2006
 	KeyTotalEnergy         = 0x2007
+	KeyStatus              = 0x2008
 	KeyCableConnected      = 0x3001
 	KeyVehicleConnected    = 0x3002
 	KeyChargingActive      = 0x3003
@@ -211,4 +212,7 @@ var table = []Entity{
 	// Reboots the Pi, as ESPHome's restart button does (SPEC §8.8).
 	{Key: KeyRestart, Platform: Button, Name: "Restart", ObjectID: "restart", Icon: "mdi:restart",
 		DeviceClass: "restart", Category: CatConfig},
+	// What the charger is doing, in words (SPEC §9.6.1). Never missing: it says when the board is lost.
+	{Key: KeyStatus, Platform: TextSensor, Name: "Status", ObjectID: "status", Icon: "mdi:ev-station",
+		get: func(s *model.Snapshot) State { return text(Status(s)) }},
 }

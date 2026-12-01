@@ -105,6 +105,7 @@ type Snapshot struct {
 
 	Desired, Applied    bool
 	ClockTrusted        bool          // the clock is trusted (SPEC §8.1.1); shown as "Clock Synced"
+	Minute              int           // local minute of day, 0..1439; valid if ClockTrusted
 	ClockSyncAge        time.Duration // time since the last sync observed on this boot; valid if ClockSyncKnown
 	ClockSyncKnown      bool
 	StartDelayPending   bool
