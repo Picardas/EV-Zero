@@ -18,7 +18,7 @@ page.
 
 The entity ids assume the device is called **EO Mini Pro 2** and has no area. If it is in an area, Home
 Assistant puts the area's name first: in an area called Driveway, `select.eo_mini_pro_2_charge_mode`
-becomes `select.driveway_eo_mini_pro_2_charge_mode`. Check the ids under **Developer tools → States** and
+becomes `select.driveway_eo_mini_pro_2_charge_mode`. Check the ids under **Tools → States** (called **Developer tools** in older versions) and
 change every `eo_mini_pro_2_` in the YAML to match.
 
 ```yaml

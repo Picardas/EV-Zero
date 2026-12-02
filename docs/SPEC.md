@@ -926,7 +926,7 @@ is diagnostic.
 | 0x2001 | text_sensor | Charger State | charger_state | mdi:ev-plug-type2 | | | | | | §7.5 names |
 | 0x2002 | sensor | Charging Current | charging_current | | A | current | measurement | 1 | | |
 | 0x2003 | sensor | Mains Voltage | mains_voltage | | V | voltage | measurement | 1 | | |
-| 0x2004 | sensor | Charging Power | charging_power | | W | power | measurement | 0 | | |
+| 0x2004 | sensor | Charging Power | charging_power | | kW | power | measurement | 2 | | Power (§8.5) in kW |
 | 0x2005 | sensor | Mains Frequency | mains_frequency | | Hz | frequency | measurement | 0 | | |
 | 0x2006 | sensor | Session Energy | session_energy | | kWh | energy | total | 3 | | |
 | 0x2007 | sensor | Total Energy | total_energy | | kWh | energy | total_increasing | 3 | | For the Energy dashboard |

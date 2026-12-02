@@ -177,7 +177,7 @@ func TestStates(t *testing.T) {
 		KeyChargeMode: {Text: "Timer"}, KeyTimer1Enabled: {}, KeyTimer1Start: {Minute: 30}, KeyTimer1End: {Minute: 270},
 		KeyTimer2Enabled: {Bool: true}, KeyTimer2Start: {Minute: 1410}, KeyTimer2End: {Minute: 5},
 		KeyVoltageCorrection: {Num: 77.8}, KeyChargerState: {Text: "charging"}, KeyChargingCurrent: {Num: 31.9},
-		KeyMainsVoltage: {Num: 241.04}, KeyChargingPower: {Num: 7689.2}, KeyMainsFrequency: {Num: 50},
+		KeyMainsVoltage: {Num: 241.04}, KeyChargingPower: {Num: 7689.2 / 1000}, KeyMainsFrequency: {Num: 50},
 		KeySessionEnergy: {Num: 1.2345}, KeyTotalEnergy: {Num: 10.5}, KeyCableConnected: {Bool: true},
 		KeyVehicleConnected: {Bool: true}, KeyChargingActive: {Bool: true}, KeyMainsFault: {},
 		KeyControllerConnected: {Bool: true}, KeyClockSynced: {Bool: true}, KeyCPUTemperature: {Num: 23.4},
@@ -257,7 +257,7 @@ func TestMissing(t *testing.T) {
 
 func TestEqual(t *testing.T) {
 	v := ByKey(KeyMainsVoltage)  // 1 decimal
-	p := ByKey(KeyChargingPower) // 0 decimals
+	p := ByKey(KeyChargingPower) // 2 decimals (kW)
 	e := ByKey(KeySessionEnergy) // 3 decimals
 	for _, c := range []struct {
 		e    *Entity
@@ -266,8 +266,8 @@ func TestEqual(t *testing.T) {
 	}{
 		{v, num(241.04), num(241.02), true},
 		{v, num(241.04), num(241.06), false},
-		{p, num(7689.2), num(7689.4), true},
-		{p, num(7689.4), num(7689.6), false},
+		{p, num(7.6892), num(7.6894), true},
+		{p, num(7.684), num(7.686), false},
 		{e, num(1.2341), num(1.2344), true},
 		{e, num(1.2344), num(1.2346), false},
 		{v, missing, num(0), false},
