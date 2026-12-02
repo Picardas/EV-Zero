@@ -81,6 +81,8 @@ type Runner struct {
 
 	core      *Core
 	trust     *ClockTrust
+	saver     *saver // nil without a state path
+	async     bool   // saves go through saver (only while Run is active)
 	cmds      chan request
 	done      chan struct{}
 	running   atomic.Bool
@@ -120,6 +122,9 @@ func New(opt Options) (*Runner, error) {
 		cmds:      make(chan request),
 		done:      make(chan struct{}),
 		subs:      map[int]chan model.Snapshot{},
+	}
+	if r.statePath != "" {
+		r.saver = newSaver(r.statePath)
 	}
 	if r.si == nil {
 		r.si = sysinfo.Host{}
@@ -175,6 +180,10 @@ func (r *Runner) Run(ctx context.Context, onTick func()) (err error) {
 		return ErrRunning
 	}
 	defer close(r.done)
+	if r.saver != nil {
+		r.saver.start()
+		r.async = true
+	}
 	defer func() {
 		if p := recover(); p != nil {
 			logx.Errorf("controller panic: %v", p)
@@ -344,6 +353,7 @@ func (r *Runner) requestReboot(ctx context.Context) error {
 	}
 	now := r.now()
 	r.save(now)
+	r.waitSaved() // the state is on disk before the host is asked to reboot (SPEC §8.8 step 4)
 	if err := r.rebooter.Request(); err != nil {
 		logx.Errorf("reboot request failed: %v", err)
 		r.core.SetHold(false)
@@ -380,6 +390,9 @@ func (r *Runner) tick(ctx context.Context, onTick func()) {
 
 func (r *Runner) tickOnce(ctx context.Context, onTick func()) (retick bool) {
 	now := r.now()
+	if r.async && r.saver.takeFailed() {
+		r.core.MarkDirty() // retried with the next periodic save, and at shutdown
+	}
 	if r.lastSys.IsZero() || now.Sub(r.lastSys) >= config.SysInfoRefresh {
 		r.lastSys = now
 		r.cpu, r.cpuOK = r.si.CPUTemp()
@@ -443,6 +456,9 @@ func (r *Runner) transact(ctx context.Context, duty uint16) PollResult {
 	return res
 }
 
+// save persists the settings and the clock record. While Run is active the write happens on the
+// saver goroutine, so a slow SD card (seconds per fsync) never delays a tick or a command reply
+// (SPEC §8.6); a failed write marks the state dirty again at the next tick.
 func (r *Runner) save(now time.Time) {
 	rec := r.trust.Record()
 	r.trust.MarkPersisted(rec) // even if the write fails: a stale record only shortens trust
@@ -450,11 +466,118 @@ func (r *Runner) save(now time.Time) {
 		r.core.MarkSaved(now)
 		return
 	}
-	if err := state.Save(r.statePath, state.File{Settings: r.core.Settings(), Clock: rec}); err != nil {
-		logx.Limitedf(logx.Error, "failed to save state to %s: %v", r.statePath, err)
+	f := state.File{Settings: r.core.Settings(), Clock: rec}
+	if r.async {
+		r.saver.put(f)
+		r.core.MarkSaved(now)
+		return
+	}
+	if err := r.saver.write(r.statePath, f); err != nil {
+		logSaveError(r.statePath, err)
 		return
 	}
 	r.core.MarkSaved(now)
+}
+
+// waitSaved blocks until every background save so far has been written; a failed one marks the
+// state dirty again.
+func (r *Runner) waitSaved() {
+	if r.async && r.saver.wait() {
+		r.core.MarkDirty()
+	}
+}
+
+func logSaveError(path string, err error) {
+	logx.Limitedf(logx.Error, "failed to save state to %s: %v", path, err)
+}
+
+// saver writes state files on its own goroutine (started by Run), one at a time and in order. Only
+// the newest pending file is kept: an older one that has not been written yet is superseded.
+type saver struct {
+	path string
+	mu   sync.Mutex
+	cond *sync.Cond
+	// pending is the file to write next; queued counts put calls and written the last put whose
+	// file has been written (or whose write failed). failed is set by a failed write.
+	pending         *state.File
+	queued, written uint64
+	failed, closed  bool
+	done            chan struct{}
+	write           func(path string, f state.File) error // state.Save; a test hook
+}
+
+func newSaver(path string) *saver {
+	s := &saver{path: path, done: make(chan struct{}), write: state.Save}
+	s.cond = sync.NewCond(&s.mu)
+	return s
+}
+
+func (s *saver) start() { go s.loop() }
+
+func (s *saver) put(f state.File) {
+	s.mu.Lock()
+	s.pending = &f
+	s.queued++
+	s.mu.Unlock()
+	s.cond.Broadcast()
+}
+
+func (s *saver) loop() {
+	defer close(s.done)
+	s.mu.Lock()
+	for {
+		for s.pending == nil && !s.closed {
+			s.cond.Wait()
+		}
+		if s.pending == nil {
+			s.mu.Unlock()
+			return // closed and drained
+		}
+		f, seq := *s.pending, s.queued
+		s.pending = nil
+		s.mu.Unlock()
+		err := s.write(s.path, f)
+		if err != nil {
+			logSaveError(s.path, err)
+		}
+		s.mu.Lock()
+		s.failed = s.failed || err != nil
+		s.written = seq
+		s.cond.Broadcast()
+	}
+}
+
+// waitWritten blocks until every file put so far has been written (or its write failed).
+func (s *saver) waitWritten() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.written < s.queued {
+		s.cond.Wait()
+	}
+}
+
+// wait is waitWritten, then reports and clears a failure.
+func (s *saver) wait() (failed bool) {
+	s.waitWritten()
+	return s.takeFailed()
+}
+
+// takeFailed reports and clears a failure without waiting.
+func (s *saver) takeFailed() (failed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	failed, s.failed = s.failed, false
+	return failed
+}
+
+// close writes any pending file, stops the goroutine and reports a failure since the last check.
+func (s *saver) close() (failed bool) {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.cond.Broadcast()
+	<-s.done
+	return s.takeFailed()
 }
 
 func (r *Runner) flushLogs() {
@@ -526,6 +649,13 @@ func (r *Runner) shutdown(ctx context.Context) {
 				logx.Debugf("shutdown poll: %v", err)
 			}
 			logx.Warnf("WARNING: could not confirm duty 0 on shutdown")
+		}
+	}
+	if r.async {
+		// Finish the background writes first; the final save below is synchronous.
+		r.async = false
+		if r.saver.close() {
+			r.core.MarkDirty()
 		}
 	}
 	if r.core.Dirty() || r.trust.Unsaved() {
