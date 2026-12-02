@@ -336,3 +336,48 @@ func TestAttemptBusyPollsOnceReplyStarts(t *testing.T) {
 		t.Errorf("slept %v while the reply was arriving; want busy polling", slept)
 	}
 }
+
+// TestDiscoverReplyTimeLogged: a successful discover logs how long the board took to answer, as a
+// warning when it is close to the reply timeout; polls log nothing (SPEC §6.3).
+func TestDiscoverReplyTimeLogged(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		op    string
+		empty int // RXLVL reads that find nothing, 1 ms (config.RXPoll) apart
+		level logx.Level
+		minMS int64
+	}{
+		{"fast discover", "discover", 120, logx.Info, 120},
+		{"slow discover", "discover", 800, logx.Warn, 750},
+		{"poll is not logged", "poll", 800, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reply := "?0000ABCD09\r"
+			chip := &fakeChip{respond: func([]byte) [][]byte { return split(reply, len(reply)) }, emptyBetween: tc.empty}
+			tr, _, _, logs := newTest(chip)
+			if _, err := tr.Exchange(context.Background(), tc.op, []byte("+15C\r"), acceptAll); err != nil {
+				t.Fatal(err)
+			}
+			if tc.op != "discover" {
+				if len(*logs) != 0 {
+					t.Fatalf("logs = %v", *logs)
+				}
+				return
+			}
+			if len(*logs) != 1 || (*logs)[0].level != tc.level {
+				t.Fatalf("logs = %v, want one at level %v", *logs, tc.level)
+			}
+			var ms int64
+			var attempt int
+			if _, err := fmt.Sscanf((*logs)[0].msg, "RS-485 discover answered in %d ms (attempt %d)", &ms, &attempt); err != nil {
+				t.Fatalf("log %q: %v", (*logs)[0].msg, err)
+			}
+			if ms < tc.minMS || ms > int64(tc.empty)+10 || attempt != 1 {
+				t.Errorf("logged %d ms, attempt %d; want about %d ms, attempt 1", ms, attempt, tc.empty)
+			}
+			if tc.level == logx.Warn && !strings.Contains((*logs)[0].msg, "close to the 1000 ms reply timeout") {
+				t.Errorf("warning lacks the timeout: %q", (*logs)[0].msg)
+			}
+		})
+	}
+}

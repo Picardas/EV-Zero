@@ -141,10 +141,14 @@ func (t *Transport) Exchange(ctx context.Context, op string, req []byte, accept 
 			t.clk.Sleep(config.AttemptGap)
 		}
 		n++
+		start := t.clk.Now()
 		line, err := t.attempt(req)
 		if err == nil {
 			aerr := accept(line)
 			if aerr == nil {
+				if op == "discover" {
+					t.logDiscover(t.clk.Now().Sub(start), n)
+				}
 				return line, nil
 			}
 			err = &attemptError{kind: backend.ErrBadReply, line: line, cause: aerr}
@@ -155,6 +159,20 @@ func (t *Transport) Exchange(ctx context.Context, op string, req []byte, accept 
 	}
 	t.logFailure(op, n, last)
 	return nil, fmt.Errorf("RS-485 %s failed after %d attempts: %w", op, n, last)
+}
+
+// logDiscover records how long the board took to answer discovery (SPEC §6.3). The original EO
+// software waited up to 3.6 s for this reply, but each EV-Zero attempt times out after
+// config.ReplyTimeout, so an answer close to that is a warning. Discovery runs only when the board
+// is (re)connected, so this logs rarely.
+func (t *Transport) logDiscover(d time.Duration, attempt int) {
+	ms := d.Milliseconds()
+	if d >= config.DiscoverSlowWarn {
+		t.logf(logx.Warn, "RS-485 discover answered in %d ms (attempt %d), close to the %d ms reply timeout",
+			ms, attempt, config.ReplyTimeout.Milliseconds())
+		return
+	}
+	t.logf(logx.Info, "RS-485 discover answered in %d ms (attempt %d)", ms, attempt)
 }
 
 // logFailure writes the final failure line, naming the last error (SPEC §6.3). Each kind has

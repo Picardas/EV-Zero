@@ -87,3 +87,56 @@ cards:
 ```
 
 `"Off"` and `"On"` are quoted, because YAML reads them unquoted as false and true.
+
+## Different times on different days
+
+EV-Zero's two timers repeat every day. EO's original app had a weekly schedule; to get one, let a Home
+Assistant automation change the timer times once a day. The times are stored on the charger, so charging
+still follows the last times set if Home Assistant is offline; only the next day's change is missed.
+
+This example charges from 00:30 to 05:30 on weeknights, and from 23:30 to 07:30 on Friday and Saturday
+nights. It runs at midday, outside both windows, so it never changes a window that is in progress. Add it
+under **Settings → Automations & scenes → Create automation → ⋮ → Edit in YAML**, and change the entity
+ids as for the card above.
+
+```yaml
+alias: EV charger weekly timer
+triggers:
+  - trigger: time
+    at: "12:00:00"
+actions:
+  - choose:
+      - conditions:
+          - condition: time
+            weekday: [fri, sat]
+        sequence:
+          - action: time.set_value
+            target:
+              entity_id: time.eo_mini_pro_2_timer_1_start
+            data:
+              time: "23:30:00"
+          - action: time.set_value
+            target:
+              entity_id: time.eo_mini_pro_2_timer_1_end
+            data:
+              time: "07:30:00"
+    default:
+      - action: time.set_value
+        target:
+          entity_id: time.eo_mini_pro_2_timer_1_start
+        data:
+          time: "00:30:00"
+      - action: time.set_value
+        target:
+          entity_id: time.eo_mini_pro_2_timer_1_end
+        data:
+          time: "05:30:00"
+  - action: switch.turn_on
+    target:
+      entity_id: switch.eo_mini_pro_2_timer_1_enabled
+mode: single
+```
+
+The charge mode must be **Timer** for the windows to apply. To skip charging on some days instead, use
+`switch.turn_off` on `switch.eo_mini_pro_2_timer_1_enabled` for those days. This syntax (`triggers:`,
+`trigger: time`, `action:`) needs Home Assistant 2024.10 or later.
