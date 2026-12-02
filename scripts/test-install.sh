@@ -122,10 +122,12 @@ check "timesyncd dispatcher hook matches repo" cmp -s "$REPO/deploy/ev-zero-time
 check "no warnings" same "$(cat "$F/err")" ""
 
 if command -v systemd-analyze >/dev/null 2>&1; then
-	# The binary and scripts are not installed on this machine; everything else must be clean.
+	# The binary and scripts are not installed on this machine, and warnings about this machine's own units
+	# (under /usr/lib/systemd or /lib/systemd) are not ours; everything else must be clean.
 	out=$(systemd-analyze verify "$ROOTFS/etc/systemd/system/ev-zero.service" "$ROOTFS/etc/systemd/system/ev-zero-firstboot.service" \
 		"$ROOTFS/etc/systemd/system/ev-zero-reboot.path" "$ROOTFS/etc/systemd/system/ev-zero-reboot.service" 2>&1 |
-		grep -v 'is not executable: No such file or directory' || true)
+		grep -v 'is not executable: No such file or directory' |
+		grep -v -e '^/usr/lib/systemd/' -e '^/lib/systemd/' || true)
 	check "systemd-analyze verify" same "$out" ""
 else
 	echo "skip systemd-analyze verify (not installed)"
