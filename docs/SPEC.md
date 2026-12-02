@@ -387,6 +387,10 @@ Error handling:
 - Each failed attempt increments `rs485_errors` (uint64) and is logged at DBG with its cause.
 - The worst case for one transaction is about 3.1 s. Only the Runner goroutine blocks; the API stays
   responsive (§3.1).
+- A successful discover logs how long the board took to answer, at INF ("RS-485 discover answered in N ms
+  (attempt k)"), or at WRN with "close to the 1000 ms reply timeout" from 750 ms (`DiscoverSlowWarn`).
+  Discovery runs only on (re)connect, so this is rare. The original EO software waited up to 3.6 s for a
+  discover reply; if this warning ever appears, the per-attempt timeout for discover needs raising.
 - The final log line names the last error:
   - `RS-485 <discover|poll> failed: reply timeout after N attempts (LSR=0x..)`
   - `… FIFO overrun (LSR=0x..)`
@@ -1743,7 +1747,7 @@ inside the image root, never on the build host.
 
 | # | Item | Mitigation |
 |---|---|---|
-| R1 | MCU watchdog units and behaviour (`wd_time` 0xA60: about 4.4 min if the unit is 0.1 s, about 44 min if it is 1 s; possibly a counter) | Duty 0 on every exit path; measured in commissioning test 6 |
+| R1 | MCU watchdog units and behaviour (`wd_time` 0xA60: about 4.4 min if the unit is 0.1 s, about 44 min if it is 1 s; possibly a counter). The board firmware is proprietary and out of scope. Field observation: from about February to October 2026 the original software rebooted the Pi about every 2 h (its cloud watchdog), leaving the board unpolled for about 2 min each time, and the owner saw charging continue throughout; so the board most likely holds its last limit through at least 2 min of silence | Duty 0 on every exit path; `ExecStopPost` stop-charge; the hardware watchdog resets a frozen Pi; commissioning test 6 can measure it |
 | R2 | Meaning of `relay_state` and `eco_7_switch` | Display only; never used in logic |
 | R3 | `?` versus `!` prefixes: only `?` on discover and `!` on status have been seen | Accept both |
 | R4 | A future Go release drops ARMv6 (`GOARM=6`) | Pin the toolchain; check the release notes at every Go bump. The core is small and language-neutral (this spec). |

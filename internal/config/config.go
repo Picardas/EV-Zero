@@ -51,6 +51,9 @@ const (
 	// ReplyTimeout is per attempt. The board's reply latency is well above the ~7 ms the reply
 	// takes to transmit; 250 ms timed out every discover on real hardware, 1000 ms does not.
 	ReplyTimeout = 1000 * time.Millisecond
+	// DiscoverSlowWarn: a discover reply slower than this is logged as a warning, since it is
+	// close to ReplyTimeout (the original EO software allowed up to 3.6 s; SPEC §6.3).
+	DiscoverSlowWarn = 750 * time.Millisecond
 	// RXBusyWindow: once reply bytes are arriving, poll RXLVL without sleeping until this long
 	// after the last byte, so a late Sleep can't overrun the 64-byte FIFO (an 80-byte reply
 	// takes ~7 ms at 115200 baud). RXBusySpins bounds the busy phase independently of the clock.
