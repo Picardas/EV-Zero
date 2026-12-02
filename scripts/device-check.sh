@@ -65,6 +65,13 @@ if [[ -f /etc/systemd/system.conf.d/90-ev-zero-device-timeout.conf ]]; then
 else
 	info "default device timeout: ${dev_to:-unset}"
 fi
+# A first-boot systemd-machine-id-commit.service that timed out leaves the ID on a tmpfs over
+# /etc/machine-id; the next boot is then a first boot again with a new machine-id.
+if findmnt -n /etc/machine-id >/dev/null 2>&1; then
+	bad "machine-id is not saved to the SD card (fix: sudo systemctl start systemd-machine-id-commit.service)"
+else
+	ok "machine-id is saved to the SD card"
+fi
 
 echo "== Wi-Fi"
 blocked=0

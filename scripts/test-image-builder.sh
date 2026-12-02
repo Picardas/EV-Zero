@@ -189,6 +189,10 @@ mk "$G/etc/systemd/system.conf.d/90-ev-zero-device-timeout.conf" 644 '[Manager]\
 mk "$G/etc/systemd/system.conf.d/99-ev-zero-watchdog.conf" 644 '[Manager]\nRuntimeWatchdogSec=1m\nRebootWatchdogSec=2m\n'
 mk "$G/usr/lib/systemd/system/regenerate_ssh_host_keys.service" 644 '[Unit]\n'
 mk "$S/regenerate_ssh_host_keys.service.d/50-ev-zero-after-sysinit.conf" 644 '[Unit]\nAfter=sysinit.target\n\n[Service]\nNice=19\n'
+for u in systemd-machine-id-commit.service systemd-sysusers.service; do
+	mk "$G/usr/lib/systemd/system/$u" 644 '[Service]\nType=oneshot\nTimeoutSec=90s\n'
+	mk "$S/$u.d/50-ev-zero-first-boot-timeout.conf" 644 '[Service]\nTimeoutStartSec=5min\n'
+done
 mk "$G/etc/ev-zero/noise.key" 600 "$(head -c 32 /dev/urandom | base64)\n"
 chmod 700 "$G/etc/ev-zero"
 mk "$G/usr/bin/ping" 755 ''
@@ -404,6 +408,16 @@ vcase regen-dropin-no-nice 'V7: regenerate_ssh_host_keys\.service lacks the Afte
 vcase regen-unit-absent ok 'rm -rf usr/lib/systemd/system/regenerate_ssh_host_keys.service etc/systemd/system/regenerate_ssh_host_keys.service.d'
 vcase regen-unit-masked ok 'rm -rf etc/systemd/system/regenerate_ssh_host_keys.service.d && ln -s /dev/null etc/systemd/system/regenerate_ssh_host_keys.service'
 
+# First-boot oneshot timeouts (machine-id commit and sysusers were killed at 90 s on a real Pi Zero W)
+vcase machine-id-timeout-missing "V7: winning systemd-machine-id-commit\.service start timeout is 'systemd-machine-id-commit\.service=90s'" 'rm etc/systemd/system/systemd-machine-id-commit.service.d/50-ev-zero-first-boot-timeout.conf'
+vcase sysusers-timeout-wrong "V7: winning systemd-sysusers\.service start timeout is '50-ev-zero-first-boot-timeout\.conf=90s'" 'sed -i "s/5min/90s/" etc/systemd/system/systemd-sysusers.service.d/50-ev-zero-first-boot-timeout.conf'
+vcase sysusers-timeout-shadowed "V7: winning systemd-sysusers\.service start timeout is 'zz-override\.conf=90s'" 'printf "[Service]\nTimeoutSec=90s\n" >etc/systemd/system/systemd-sysusers.service.d/zz-override.conf'
+vcase sysusers-timeout-other-section ok 'printf "[Unit]\nTimeoutSec=1s\n" >etc/systemd/system/systemd-sysusers.service.d/zz-unit.conf'
+vcase sysusers-timeout-vendor-same-name ok 'mkdir -p usr/lib/systemd/system/systemd-sysusers.service.d && printf "[Service]\nTimeoutStartSec=90s\n" >usr/lib/systemd/system/systemd-sysusers.service.d/50-ev-zero-first-boot-timeout.conf'
+vcase sysusers-timeout-vendor-later "V7: winning systemd-sysusers\.service start timeout is 'zz-vendor\.conf=90s'" 'mkdir -p usr/lib/systemd/system/systemd-sysusers.service.d && printf "[Service]\nTimeoutStartSec=90s\n" >usr/lib/systemd/system/systemd-sysusers.service.d/zz-vendor.conf'
+vcase machine-id-commit-absent ok 'rm -rf usr/lib/systemd/system/systemd-machine-id-commit.service etc/systemd/system/systemd-machine-id-commit.service.d'
+vcase machine-id-commit-masked ok 'rm -rf etc/systemd/system/systemd-machine-id-commit.service.d && ln -s /dev/null etc/systemd/system/systemd-machine-id-commit.service'
+
 # Fix 3 (Finding B: cmdline.txt root= and serial console stripping)
 vcase cmdline-no-root 'V2: cmdline\.txt has no root= parameter' 'sed -i "s/root=[^ ]* //" boot/firmware/cmdline.txt'
 vcase cmdline-serial0 'V9: cmdline\.txt still has a serial console \(console=serial0,115200\)' 'sed -i "s/^/console=serial0,115200 /" boot/firmware/cmdline.txt'
@@ -414,6 +428,9 @@ vcase cmdline-ttyS0 'V9: cmdline\.txt still has a serial console \(console=ttyS0
 check "chroot-setup.sh sets DefaultDeviceTimeoutSec=5min" grep -qF 'DefaultDeviceTimeoutSec=5min' "$IB/chroot-setup.sh"
 check "chroot-setup.sh sets After=sysinit.target" grep -qF 'After=sysinit.target' "$IB/chroot-setup.sh"
 check "chroot-setup.sh sets Nice=19" grep -qF 'Nice=19' "$IB/chroot-setup.sh"
+check "chroot-setup.sh sets TimeoutStartSec=5min" grep -qF 'TimeoutStartSec=5min' "$IB/chroot-setup.sh"
+check "chroot-setup.sh covers systemd-machine-id-commit.service and systemd-sysusers.service" \
+	grep -qF 'for unit in systemd-machine-id-commit.service systemd-sysusers.service; do' "$IB/chroot-setup.sh"
 check "chroot-setup.sh enables NetworkManager-dispatcher.service" grep -qF 'systemctl enable NetworkManager-dispatcher.service' "$IB/chroot-setup.sh"
 check "chroot-setup.sh presets enable NetworkManager-dispatcher.service" grep -qF 'enable NetworkManager-dispatcher.service' "$IB/chroot-setup.sh"
 

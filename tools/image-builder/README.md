@@ -38,7 +38,11 @@ an independent implementation and copies no OpenEO code.
      first-boot work cannot trip `boot-firmware.mount` into `emergency.target`, and (when
      `regenerate_ssh_host_keys.service` is installed) writes
      `/etc/systemd/system/regenerate_ssh_host_keys.service.d/50-ev-zero-after-sysinit.conf`
-     (`After=sysinit.target`, `Nice=19`) so SSH key generation does not compete with early boot.
+     (`After=sysinit.target`, `Nice=19`) so SSH key generation does not compete with early boot. It also writes
+     `50-ev-zero-first-boot-timeout.conf` (`TimeoutStartSec=5min`) drop-ins for
+     `systemd-machine-id-commit.service` and `systemd-sysusers.service`. On a real Pi Zero W first boot both hit
+     their 90 s timeout; a killed machine-id commit leaves the ID only in `/run`, so the next boot is a first
+     boot again with a new machine-id.
    - SSH uses `ssh.service` (not `ssh.socket`). Key-only login is written to
      `/etc/ssh/sshd_config.d/00-ev-zero-ssh.conf`: sshd keeps the first value it reads, and `00-` sorts before
      the base image's own drop-ins. The builder then runs `sshd -T` inside the image to confirm what sshd
@@ -57,8 +61,8 @@ an independent implementation and copies no OpenEO code.
 7. Writes `/etc/ev-zero-image-release` (build facts, no secrets), checks the image with
    [`verify-image.sh`](verify-image.sh) (files and units including `90-ev-zero-timesyncd` and
    `NetworkManager-dispatcher.service`, `cmdline.txt` including `root=` and no serial `console=`, rfkill and
-   NetworkManager state, SSH, the admin user, first-boot services including `DefaultDeviceTimeoutSec=5min` and
-   `regenerate_ssh_host_keys.service` ordering, the Wi-Fi profile, UART/Bluetooth and the watchdog settings),
+   NetworkManager state, SSH, the admin user, first-boot services including `DefaultDeviceTimeoutSec=5min`,
+   `regenerate_ssh_host_keys.service` ordering and the machine-id commit and sysusers start timeouts, the Wi-Fi profile, UART/Bluetooth and the watchdog settings),
    byte-compares `90-ev-zero-timesyncd` and `ev-zero-wifi-watchdog.sh` with `deploy/`, runs
    `scripts/test-wifi-watchdog.sh --dropin` on the rendered watchdog settings, trims free space, and writes:
    - `out/ev-zero_<version>_<date>[_wifi].img.xz`

@@ -256,6 +256,45 @@ vi_effective_systemd_conf() {
 	printf '%s\n' "$winner"
 }
 
+# vi_effective_start_timeout ROOT UNIT prints "<basename>=<value>" of the last TimeoutStartSec= or
+# TimeoutSec= under [Service], reading UNIT's unit file and then its UNIT.d drop-ins in LC_ALL=C
+# basename order (later wins, as in systemd). Empty if neither is set anywhere.
+vi_effective_start_timeout() {
+	local root=$1 unit=$2 base f line entry sec="" winner="" d rd uf=""
+	local -a files=()
+	for d in /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+		rd=$(vi_resolve "$root" "$d/$unit") || continue
+		if [[ -f $root$rd && ! -L $root$rd ]]; then
+			uf=$root$rd
+			break
+		fi
+	done
+	[[ -z $uf ]] || files+=("$unit"$'\t'"$uf")
+	while IFS= read -r entry; do
+		files+=("$entry")
+	done < <(vi_collect_dropins "$root" "/etc/systemd/system/$unit.d" "/run/systemd/system/$unit.d" \
+		"/usr/local/lib/systemd/system/$unit.d" "/usr/lib/systemd/system/$unit.d" "/lib/systemd/system/$unit.d")
+	for entry in "${files[@]}"; do
+		base=${entry%%$'\t'*}
+		f=${entry#*$'\t'}
+		[[ -n $f ]] || continue
+		sec=""
+		while IFS= read -r line || [[ -n $line ]]; do
+			line=${line%$'\r'}
+			[[ $line =~ ^[[:space:]]*($|[#;]) ]] && continue
+			if [[ $line =~ ^[[:space:]]*\[([^]]*)\] ]]; then
+				sec=${BASH_REMATCH[1]}
+				continue
+			fi
+			[[ $sec == Service ]] || continue
+			if [[ $line =~ ^[[:space:]]*(TimeoutStartSec|TimeoutSec)[[:space:]]*=[[:space:]]*([^[:space:]#;]*) ]]; then
+				winner="$base=${BASH_REMATCH[2]}"
+			fi
+		done <"$f"
+	done
+	printf '%s\n' "$winner"
+}
+
 verify_image_root() {
 	local root=$1 boot=$2 rid=${VERIFY_IMAGE_ROOT_UID:-0}
 	local VI_FAILS=0 f u l n home uid want got first conf r rf
@@ -601,6 +640,14 @@ verify_image_root() {
 			vi_fail "V7: regenerate_ssh_host_keys.service lacks the After=sysinit.target / Nice=19 drop-in"
 		fi
 	fi
+	for u in systemd-machine-id-commit.service systemd-sysusers.service; do
+		if ! vi_unit_file "$root" "$u" || vi_masked "$root" "$u"; then
+			continue
+		fi
+		got=$(vi_effective_start_timeout "$root" "$u")
+		[[ $got == "50-ev-zero-first-boot-timeout.conf=5min" ]] ||
+			vi_fail "V7: winning $u start timeout is '${got:-unset}', expected '50-ev-zero-first-boot-timeout.conf=5min'"
+	done
 
 	# --- V8: the Wi-Fi profile ---------------------------------------------------------------
 	f=$root/etc/NetworkManager/system-connections/custom-wifi.nmconnection

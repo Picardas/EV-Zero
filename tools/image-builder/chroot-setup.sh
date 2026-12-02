@@ -433,9 +433,10 @@ EOF
 	systemctl enable ev-zero-ssh-hostkeys.service
 fi
 
-# --- First-boot timeout and SSH keygen ordering (Pi Zero W single core) ------
+# --- First-boot timeouts and SSH keygen ordering (Pi Zero W single core) -----
 # Raise the systemd device timeout so first-boot work cannot trip boot-firmware.mount into
-# emergency mode, and keep stock SSH host key regeneration out of early boot.
+# emergency mode, keep stock SSH host key regeneration out of early boot, and give the first-boot
+# oneshots that commit the machine-id and create system accounts time to finish.
 log "Raising DefaultDeviceTimeoutSec to 5min"
 mkdir -p /etc/systemd/system.conf.d
 cat >/etc/systemd/system.conf.d/90-ev-zero-device-timeout.conf <<'EOF'
@@ -461,6 +462,22 @@ Nice=19
 EOF
 	chmod 0644 /etc/systemd/system/regenerate_ssh_host_keys.service.d/50-ev-zero-after-sysinit.conf
 fi
+
+# On a real Pi Zero W first boot, systemd-machine-id-commit.service (90 s) and systemd-sysusers.service
+# timed out while early boot was busy on the SD card. A killed machine-id commit leaves the ID only in
+# /run, so the next boot is a first boot again with a new machine-id. Give both 5 minutes to start.
+for unit in systemd-machine-id-commit.service systemd-sysusers.service; do
+	[[ -f /usr/lib/systemd/system/$unit || -f /lib/systemd/system/$unit ]] || continue
+	log "Raising $unit start timeout to 5min"
+	mkdir -p "/etc/systemd/system/$unit.d"
+	cat >"/etc/systemd/system/$unit.d/50-ev-zero-first-boot-timeout.conf" <<'EOF'
+# Written by EV-Zero image builder: a Pi Zero W's first boot can keep this oneshot waiting on the SD
+# card past systemd's default timeout; it is killed and fails, leaving its work undone.
+[Service]
+TimeoutStartSec=5min
+EOF
+	chmod 0644 "/etc/systemd/system/$unit.d/50-ev-zero-first-boot-timeout.conf"
+done
 
 if [[ -z $USER_PASSWORD_HASH ]]; then
 	log "Configuring passwordless sudo for '$ADMIN_USER' (password login is locked)"
