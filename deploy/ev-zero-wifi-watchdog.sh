@@ -24,9 +24,13 @@
 # On a failed check the Wi-Fi radio is turned on if NetworkManager reports it disabled (that run
 # then does nothing else). Otherwise consecutive failed checks escalate (with the defaults, one check
 # every 2 min plus the run time):
-#   3, 12, 21, ...  Level 1: Wi-Fi power saving off, nmcli disconnect and reconnect wlan0.
+#   3, 12, 21, ...  Level 1: Wi-Fi power saving off, nmcli disconnect, then bring wlan0's saved
+#                   Wi-Fi profile up by name (nmcli connection up), which also works when the
+#                   network is missing from the last scan.
 #   6, 15, 24, ...  Level 2: Wi-Fi radio off and on, wait up to WATCHDOG_RECONNECT_WAIT_SEC for
-#                   wlan0 to reconnect, and restart NetworkManager only if it has not.
+#                   wlan0 to reconnect. If it has not and is not even associated with an access
+#                   point, the chip is likely wedged (scans fail, the network is "not found"), so
+#                   level 2.5 runs at once when it is available; otherwise NetworkManager is restarted.
 #   9, 18, 27, ...  Level 2.5: reset the brcmfmac driver of the SDIO Wi-Fi chip (unbind and rebind
 #                   its SDIO functions), at most WATCHDOG_DRIVER_RESET_MAX times per outage. It runs
 #                   even while wlan0 is still associated, because a wedged chip can stay associated
@@ -723,6 +727,23 @@ ensure_radio_on() {
 	done
 }
 
+# wifi_profile sets wifi_uuid to the UUID of the saved Wi-Fi profile to bring up on the interface:
+# the most recently used autoconnect 802-11-wireless profile. Empty if there is none or nmcli fails.
+wifi_uuid=""
+wifi_profile() {
+	local out="" u t a ts best=-1 re_uuid='^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$'
+	wifi_uuid=""
+	out=$(nm_call "$WATCHDOG_NMCLI_TIMEOUT_SEC" -t -f UUID,TYPE,AUTOCONNECT,TIMESTAMP connection show 2>/dev/null) || nm_note $?
+	while IFS=: read -r u t a ts; do
+		[[ $u =~ $re_uuid && $t == 802-11-wireless && $a == yes ]] || continue
+		[[ $ts =~ ^[0-9]{1,12}$ ]] || ts=0
+		if ((10#$ts > best)); then
+			best=$((10#$ts))
+			wifi_uuid=$u
+		fi
+	done <<<"$out"
+}
+
 level1() {
 	power_save_off
 	if ((nm_hung)); then
@@ -744,8 +765,23 @@ level1() {
 	if ((nm_hung == 0)); then
 		nm_call "$WATCHDOG_NMCLI_TIMEOUT_SEC" device set "$WATCHDOG_IFACE" autoconnect yes >/dev/null 2>&1 || true
 	fi
+	local rc=0 how
+	((nm_hung)) || wifi_profile
 	if ((nm_hung == 0)); then
-		nm_call 40 --wait 30 device connect "$WATCHDOG_IFACE" >/dev/null 2>&1 || true
+		# "device connect" only picks a profile whose network is in the current scan results; with
+		# none it tries to create a new profile and fails at once ("A 'wireless' setting is
+		# required"). "connection up" names the saved profile, so NetworkManager tries it even
+		# when the last scan missed the network.
+		if [[ -n $wifi_uuid ]]; then
+			how="connection up $wifi_uuid"
+			nm_call 40 --wait 30 connection up uuid "$wifi_uuid" ifname "$WATCHDOG_IFACE" >/dev/null 2>&1 || rc=$?
+		else
+			how="device connect"
+			nm_call 40 --wait 30 device connect "$WATCHDOG_IFACE" >/dev/null 2>&1 || rc=$?
+		fi
+		if ((rc != 0 && nm_hung == 0)); then
+			log "level 1: nmcli $how failed (rc=$rc)"
+		fi
 	fi
 	if ((nm_hung)); then
 		log "restarting NetworkManager.service (nmcli did not respond)"
@@ -787,17 +823,37 @@ level2() {
 	if ((nm_rc == 0)); then
 		wait_connected "$WATCHDOG_RECONNECT_WAIT_SEC" || true
 	fi
-	if ((nm_rc != 0)) || [[ $nm_dev_state != connected ]]; then
-		log "restarting NetworkManager.service (nmcli rc=$nm_rc, state=${nm_dev_state:-unknown}, waited ${wc_waited}s)"
-		nm_restart
-	else
+	if ((nm_rc == 0)) && [[ $nm_dev_state == connected ]]; then
 		log "$WATCHDOG_IFACE reconnected after ${wc_waited}s"
+		return 0
 	fi
+	if ((nm_rc == 0 && nm_hung == 0 && from_level25 == 0)); then
+		assoc_checked=0
+		if ! wifi_associated && driver_reset_available; then
+			log "level 2: $WATCHDOG_IFACE did not reconnect within ${wc_waited}s and is not associated with an access point; resetting the Wi-Fi driver now"
+			level25
+			return 0
+		fi
+	fi
+	log "restarting NetworkManager.service (nmcli rc=$nm_rc, state=${nm_dev_state:-unknown}, waited ${wc_waited}s)"
+	nm_restart
+}
+
+# driver_reset_available: true if level 2.5 would reset the driver now (enabled, a brcmfmac SDIO
+# chip found, fewer than WATCHDOG_DRIVER_RESET_MAX resets this outage, enough run budget). Level 2
+# escalates only then, so level 2.5 never falls back to level 2 from there.
+driver_reset_available() {
+	[[ $WATCHDOG_DRIVER_RESET == yes ]] || return 1
+	(($(read_count "$RESETS_FILE") < WATCHDOG_DRIVER_RESET_MAX)) || return 1
+	budget_left "$LEVEL_BUDGET_SEC" || return 1
+	find_sdio && ((sdio_rescue == 0))
 }
 
 # level25 resets the brcmfmac driver of the SDIO Wi-Fi chip: unbind its SDIO functions (highest
 # first), wait, bind them again (lowest first), then let NetworkManager reconnect.
+from_level25=0
 level25() {
+	from_level25=1
 	if ((nm_hung)); then
 		log "level 2.5: restarting NetworkManager.service (nmcli did not respond)"
 		nm_restart

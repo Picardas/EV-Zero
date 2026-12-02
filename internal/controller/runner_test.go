@@ -298,6 +298,15 @@ func (g *rig) stop() error {
 	}
 }
 
+// flushedPath waits for the Runner's background state writes, then returns the state path.
+func (g *rig) flushedPath() string {
+	g.r.saver.waitWritten()
+	return g.path
+}
+
+// readState returns the state file once the background writes have finished.
+func (g *rig) readState() ([]byte, error) { return os.ReadFile(g.flushedPath()) }
+
 func (g *rig) do(cmd model.Command) {
 	g.t.Helper()
 	if err := g.r.Do(context.Background(), cmd); err != nil {
@@ -341,7 +350,7 @@ func TestRunnerOnModeAndShutdown(t *testing.T) {
 	if !strings.Contains(g.logs.String(), "ev-zero[INF]: connected to EO board 0000ABCD (fw=0x14, len=76, wd_cur=0x000, wd_time=0x03C)") {
 		t.Fatalf("logs:\n%s", g.logs)
 	}
-	if b, _ := os.ReadFile(g.path); !strings.Contains(string(b), "mode=On\n") {
+	if b, _ := g.readState(); !strings.Contains(string(b), "mode=On\n") {
 		t.Fatalf("not saved immediately:\n%s", b)
 	}
 
@@ -378,7 +387,7 @@ func TestRunnerOnModeAndShutdown(t *testing.T) {
 	if g.stops.Load() != 1 {
 		t.Fatal("OnStopping not called once")
 	}
-	file, _, _ := state.Load(g.path)
+	file, _, _ := state.Load(g.flushedPath())
 	saved := file.Settings
 	if math.Abs(saved.EnergyTotalKWh-total) > 1e-6 {
 		t.Fatalf("energy not saved on shutdown: %v vs %v", saved.EnergyTotalKWh, total)
@@ -442,7 +451,7 @@ func TestRunnerPowerLossDowngrade(t *testing.T) {
 		t.Fatal("charging after downgrade")
 	}
 	g.stop()
-	if b, _ := os.ReadFile(g.path); !strings.Contains(string(b), "mode=Off\n") {
+	if b, _ := g.readState(); !strings.Contains(string(b), "mode=Off\n") {
 		t.Fatalf("downgrade not persisted:\n%s", b)
 	}
 }
@@ -487,7 +496,7 @@ func TestRunnerCommandValidation(t *testing.T) {
 	g.do(model.SetTimerWindow{Index: 1, Start: 1380, End: 60})
 	g.do(model.SetRandomStartDelay{On: false})
 	g.do(model.SetVoltageCorrection{Percent: 100})
-	file, _, _ := state.Load(g.path)
+	file, _, _ := state.Load(g.flushedPath())
 	s := file.Settings
 	if s.Timers[1] != (model.Timer{Enabled: true, Start: 1380, End: 60}) || s.RandomStartDelay || s.VoltageCorrection != 100 {
 		t.Fatalf("persisted %+v", s)
@@ -667,7 +676,7 @@ func TestRunnerTimerUsesLocalTime(t *testing.T) {
 
 // clockRecord returns the clock_sync_boottime_s value in the state file, or "".
 func (g *rig) clockRecord() string {
-	b, _ := os.ReadFile(g.path)
+	b, _ := g.readState()
 	for line := range strings.Lines(string(b)) {
 		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "clock_sync_boottime_s="); ok {
 			if !strings.Contains(string(b), "clock_sync_boot_id="+testBootID+"\n") {
@@ -730,7 +739,7 @@ func TestRunnerClockRecordFromOtherBootIgnored(t *testing.T) {
 		t.Fatalf("logs:\n%s", g.logs)
 	}
 	g.stop()
-	if b, _ := os.ReadFile(g.path); strings.Contains(string(b), "clock_sync") {
+	if b, _ := g.readState(); strings.Contains(string(b), "clock_sync") {
 		t.Fatalf("stale record kept:\n%s", b)
 	}
 }
@@ -858,7 +867,7 @@ func TestRunnerNoBootID(t *testing.T) {
 	if !g.r.Latest().ClockTrusted {
 		t.Fatal("in-memory trust needs no boot ID")
 	}
-	if b, _ := os.ReadFile(g.path); strings.Contains(string(b), "clock_sync") {
+	if b, _ := g.readState(); strings.Contains(string(b), "clock_sync") {
 		t.Fatalf("record written without a boot ID:\n%s", b)
 	}
 }
@@ -1039,8 +1048,72 @@ func TestRunnerSaveFailureIsLogged(t *testing.T) {
 	if g.r.Latest().Settings.Mode != model.ModeTimer {
 		t.Fatal("mode not applied")
 	}
+	g.r.saver.waitWritten()
 	if firstRun(t) && !strings.Contains(g.logs.String(), "ev-zero[ERR]: failed to save state to ") {
 		t.Fatalf("logs:\n%s", g.logs)
+	}
+}
+
+// A save stuck on a slow SD card must not hold up commands or ticks (SPEC §8.6); only the newest
+// pending state is written once the card catches up.
+func TestRunnerSlowSaveDoesNotBlockCommands(t *testing.T) {
+	g := newRig(t, "")
+	release := make(chan struct{})
+	var writes atomic.Int32
+	g.r.saver.write = func(path string, f state.File) error {
+		if writes.Add(1) == 1 {
+			<-release
+		}
+		return state.Save(path, f)
+	}
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	g.start()
+	t.Cleanup(unblock) // runs before the rig's stop, so a failure cannot hang the shutdown save
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, m := range []model.Mode{model.ModeOff, model.ModeOn, model.ModeTimer, model.ModeOff, model.ModeTimer} {
+		if err := g.r.Do(ctx, model.SetMode{Mode: m}); err != nil {
+			t.Fatalf("Do(%v) while a save is stuck: %v", m, err)
+		}
+	}
+	if g.r.Latest().Settings.Mode != model.ModeTimer {
+		t.Fatal("mode not applied")
+	}
+	unblock()
+	b, _ := g.readState()
+	if !strings.Contains(string(b), "mode=Timer\n") {
+		t.Fatalf("newest state not written:\n%s", b)
+	}
+	if n := writes.Load(); n > 3 {
+		t.Fatalf("%d writes: superseded states were not dropped", n)
+	}
+}
+
+// A failed background save leaves the state dirty, so shutdown writes it.
+func TestRunnerFailedBackgroundSaveRetriedAtShutdown(t *testing.T) {
+	g := newRig(t, "")
+	var failing atomic.Bool
+	failing.Store(true)
+	g.r.saver.write = func(path string, f state.File) error {
+		if failing.Load() {
+			return errors.New("injected write failure")
+		}
+		return state.Save(path, f)
+	}
+	g.start()
+	g.do(model.SetMode{Mode: model.ModeTimer})
+	g.r.saver.waitWritten()
+	if _, err := os.Stat(g.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state file written despite the failures: %v", err)
+	}
+	failing.Store(false)
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(g.path)
+	if !strings.Contains(string(b), "mode=Timer\n") {
+		t.Fatalf("mode not saved at shutdown after failed background writes:\n%s", b)
 	}
 }
 

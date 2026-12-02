@@ -693,6 +693,13 @@ clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole s
   On -> Off on startup". `Timer` persists.
 - **Atomic save:** write `<path>.tmp.<pid>` with mode 0600, fsync it, rename it over the old file, then fsync the
   directory. Save immediately on any config change.
+- **Background writes.** While the Runner is running, saves are handed to a single writer goroutine, so neither a
+  tick nor a command reply waits for the SD card. A poor card can take several seconds per fsync, and the
+  ESPHome API gives up on a command after 10 s (`APICommandWait`): Home Assistant then shows the switch snap
+  back although the change was applied. Writes happen one at a time, in order; a state still waiting to be
+  written is replaced by a newer one. A failed write marks the state dirty again, so it is retried with the
+  next periodic save and at shutdown. A reboot from HA (§8.8) and shutdown (§8.7) wait for the writes to
+  finish.
 
 #### 8.6.1 Identity file
 
@@ -724,7 +731,8 @@ This sequence runs on SIGTERM or SIGINT (via context cancel), or on any fatal er
 1. Log "shutting down cleanly" and send `STOPPING=1`.
 2. If an address is known, send one transaction with **duty 0** (3 attempts, at most about 3.1 s). Log the
    outcome: "charge stopped (board confirmed duty 0)" or "WARNING: could not confirm duty 0 on shutdown".
-3. Save state if it is dirty or the clock record is newer than the one saved (§8.1.1). Then close the API
+3. Wait for background writes (§8.6) to finish, then save state if it is dirty (including after a failed
+   background write) or the clock record is newer than the one saved (§8.1.1). Then close the API
    sessions, unlink the ctrl socket and close the hardware.
 4. `main` recovers a panic in the Runner, runs steps 1–3, and then exits 1.
 
@@ -769,7 +777,7 @@ reboot the Pi; it could already stop charging.
 3. The command's own tick sends duty 0 and runs the echo check (§8.3). INF "charge stopped for reboot (board
    confirmed duty 0)", or WRN "could not confirm duty 0 before reboot; rebooting anyway (shutdown and stop-charge
    repeat it)".
-4. The state is saved.
+4. The state is saved, and the Runner waits until the write is on the card (§8.6).
 5. The request file is created; an existing file counts. INF "reboot requested from the system; waiting for
    shutdown". These lines reach log-subscribed HA sessions live. A button press has no reply message.
 6. systemd starts the reboot and stops ev-zero.service with SIGTERM. §8.7 runs: duty 0 again, save, and
@@ -1422,9 +1430,21 @@ logged and left alone. During level 2.5, if no `wlan` switch was soft-blocked be
 **Escalation** on consecutive failures (the counter is in `/run`, so it restarts at 0 on each boot; with the
 defaults one check every 2 min plus the run time):
 - 3, 12, 21, …: **level 1.** Wi-Fi power saving off, then `nmcli device disconnect`, `autoconnect yes` and
-  `nmcli --wait 30 device connect`.
+  `nmcli --wait 30 connection up uuid <UUID> ifname wlan0`, where `<UUID>` is the most recently used
+  autoconnect `802-11-wireless` profile (`nmcli -t -f UUID,TYPE,AUTOCONNECT,TIMESTAMP connection show`).
+  `nmcli device connect` is used only when there is no such profile: it picks only a profile whose network is
+  in the current scan results, and with none it tries to create a profile and fails at once ("A 'wireless'
+  setting is required if no AP path was given"), which made level 1 a no-op when the network had dropped out
+  of the scan. A non-zero exit is logged ("level 1: nmcli … failed (rc=N)").
 - 6, 15, 24, …: **level 2.** `nmcli radio wifi off`, 5 s, `on`, then wait up to 30 s for wlan0 to be
-  `connected`. Only if it isn't, `systemctl --no-block restart NetworkManager.service`.
+  `connected`. If it isn't, and `iw` does not report it associated with an access point either, the chip is
+  probably wedged (on a charger on 2 December 2026 a scan failed after a beacon loss, the network stayed "not
+  found" through levels 1 and 2 and a NetworkManager restart, and only the driver reset brought it back), so
+  **level 2.5 runs at once** in the same run when it is available (enabled, a brcmfmac SDIO chip, fewer than
+  `WATCHDOG_DRIVER_RESET_MAX` resets this outage, at least 30 s of run budget left), logging "level 2: wlan0
+  did not reconnect within Ns and is not associated with an access point; resetting the Wi-Fi driver now".
+  Otherwise, `systemctl --no-block restart NetworkManager.service`. Level 2.5 reached this way never falls back
+  to level 2.
 - 9, 18, 27, …: **level 2.5, Wi-Fi driver reset.** Unbind the brcmfmac SDIO functions of the Wi-Fi chip, highest
   first (`mmcN:xxxx:2`, then `:1`), wait 2 s, bind them again lowest first, wait up to 20 s for wlan0, turn
   power saving off, set `autoconnect yes` and reconnect. It **always runs when due**: even while `iw` reports
@@ -1471,7 +1491,7 @@ The status lines are matched with anchored patterns (`^mode:[[:space:]]+(Off|On|
   with Wi-Fi disabled. The first failed check, about 3 min after boot, finds the radio off and turns it on.
 
 **Bounded runs.** Every external call has a timeout: `nmcli` 10 s (`WATCHDOG_NMCLI_TIMEOUT_SEC`; 40 s for
-`--wait 30 device connect`), `iw` 3 s, `systemctl` and `wpa_cli` 5–10 s, `ev-zero status` 5 s, the reboot
+`--wait 30 connection up` or `device connect`), `iw` 3 s, `systemctl` and `wpa_cli` 5–10 s, `ev-zero status` 5 s, the reboot
 call 30 s. Once `nmcli` has timed out in a run (`nm_hung`), no
 further optional `nmcli` call is made; NetworkManager is restarted with `systemctl --no-block restart` instead.
 Optional steps stop when the run has used `WATCHDOG_RUN_BUDGET_SEC` (100 s, measured on the monotonic clock);
@@ -1495,7 +1515,7 @@ clock- or NTP-triggered reboot.
 | Path | Trigger | Effect on charging |
 |---|---|---|
 | Wi-Fi watchdog | Level 3 above | stop-charge on shutdown; On → Off; trust lost |
-| Wi-Fi driver reset (level 2.5) | Checks 9, 18, 27 of an outage | None; Wi-Fi and HA sessions drop for up to about 30 s |
+| Wi-Fi driver reset (level 2.5) | Checks 9, 18, 27 of an outage, and checks 6, 15, 24 when level 2 leaves wlan0 neither connected nor associated; at most 3 per outage | None; Wi-Fi and HA sessions drop for up to about 30 s |
 | HA Restart button (§8.8) | Button press; refused under 5 min of uptime; withdrawn after 60 s | Duty 0 first; then as above |
 | Hardware watchdog (`--hw-watchdog`; opt-in in `install.sh`, on by default in `tools/image-builder`) | Kernel hang not serviced for ~16 s (`max_hw_heartbeat_ms`), PID 1 hang for 60–75 s (`RuntimeWatchdogSec=1m`), or shutdown hang for 2 min (`RebootWatchdogSec=2m`) | Hard reset, no stop-charge (the MCU watchdog covers it, R1); On → Off; trust lost |
 | `install-detached.sh` | 30 s after an install that just enabled SPI | Daemon not yet running; none |
@@ -1532,7 +1552,7 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 | Package | Must cover |
 |---|---|
 | eoproto | Checksums. Every frame in `mcu-frames.json`, including the discover reply. Lowercase-hex rejection, garbage resync, records of length below 66, 66 and 76, non-hex fields, unknown states, amps↔duty for 0..40 A. |
-| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. |
+| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. |
 | state | Round-trip. Loading `state-file-example.txt`. Invalid fields, truncation, CRLF. Clock record: absent, valid, partial, invalid, floored to seconds, not written without a valid record. |
 | state (identity, §8.6.1) | Format and parse round-trip; CRLF, blank lines and unknown keys ignored; another `version` read with a warning; invalid, multicast and all-zero `wlan_mac` dropped with a warning; atomic 0600 save; a missing file is silent. |
 | sysinfo (MAC) | wlan0's permanent address from `ETHTOOL_GPERMADDR`, else sysfs with `addr_assign_type` 0; a current, randomised address is not reported as permanent; missing interfaces. |
@@ -1580,7 +1600,9 @@ at a real charger. An optional extra run uses the real
 **Shell harnesses** (`make test-scripts`; addresses are RFC 5737 documentation addresses and MACs are
 `02:00:00:00:00:0x` placeholders):
 - `scripts/test-wifi-watchdog.sh` runs the watchdog against stubbed `ping`, `ip`, `nmcli`, `iw`, `systemctl`,
-  `timeout`, `ev-zero` and a fake `/sys`: the 3/6/9/12 schedule, the level 2.5 SDIO validation and
+  `timeout`, `ev-zero` and a fake `/sys`: the 3/6/9/12 schedule, the level 1 profile choice and its
+  `device connect` fallback, the level 2 escalation to the driver reset (and when it must not happen), the
+  level 2.5 SDIO validation and
   unbind/bind order and its per-outage cap, the association guard, each reboot inhibitor and the restart-window
   retry, the latch, the markers, exit traps and `restore_pending`, `nm_hung`, the run budget, the lock and the
   IPv4-only target. `--dropin FILE` also runs a rendered `10-ev-zero.conf` through the hard-outage scenario
@@ -1737,7 +1759,7 @@ inside the image root, never on the build host.
 | R14 | The Wi-Fi watchdog misjudges connectivity (ICMP filtered, ARP behaviour unverified on the Pi) and bounces Wi-Fi or reboots needlessly; a reboot stops a charge, turns On into Off and discards clock trust | Passes on ping, HA session or a REACHABLE next-hop neighbour (also across VLANs); restarts the Wi-Fi driver at check 9 before any reboot; reboots only from check 12 (about 28 min), with wlan0 neither connected nor associated, at most once per outage (latch cleared after 15 passes), never while charging, in On, or in Timer with a trusted clock and a vehicle; `--no-wifi-watchdog-reboot` and `--no-wifi-watchdog`; commissioning tests 13–17 |
 | R15 | Image builder on a newer base image: its first-boot tooling (user wizard, `userconf.txt`, cloud-init, `systemd-firstboot`, netplan, SSH socket activation and drop-ins, SSH host-key regeneration, `rfkill` defaults, login shell defaults, `early-watchdog` DTB overrides) changes between Raspberry Pi OS releases, and `_latest` moves without notice | The builder sets up the admin user in the image with `/bin/bash` (renaming `pi` and `/etc/subuid`/`/etc/subgid`), enables `getty@tty1.service`, writes passwordless `sudo` when there is no password, disables the user wizard and its SSH banner, disables cloud-init, masks `systemd-firstboot`, disables `systemd-networkd`, enables `NetworkManager-dispatcher.service`, refuses a netplan `wifis:`, pins first-boot presets in `/etc/systemd/system-preset/00-ev-zero.preset`, raises `DefaultDeviceTimeoutSec=5min`, orders `regenerate_ssh_host_keys.service` after `sysinit.target` (`Nice=19`), raises the `systemd-machine-id-commit.service` and `systemd-sysusers.service` start timeouts to 5 min, adds `rfkill.default_state=1` + `zz-ev-zero-rfkill.conf`, enables `ssh.service` (not the socket), writes `00-ev-zero-ssh.conf` and checks it with `sshd -T`, and installs `ev-zero-ssh-hostkeys.service`. It accepts only `bookworm`/`trixie` unless overridden, can pin `BASE_IMAGE_SHA256`, and `verify-image.sh` checks V1–V10. Run `make device-check` and the §13.6 checklist on each new base release. |
 | R16 | What the charger board connects to GPIO14/15 (UART0 TXD/RXD) is unverified; with `disable-bt` the firmware would enable the PL011 UART and a serial console there, transmitting boot and login output into an unknown circuit | Belts-and-braces: `enable_uart=0` whenever Bluetooth is disabled, serial `console=` tokens stripped from `cmdline.txt` (saved in `/usr/local/share/ev-zero/cmdline-serial-console`), `hciuart` drop-in, `--keep-bt` restores the stock state; `device-check.sh` reads the pin functions, `/proc/cmdline`, `cmdline.txt` and active `serial-getty@*` units; commissioning test 11; fall back to `dtparam=uart0=off` if the pins still show ALT0 |
-| R17 | Unbinding and rebinding the brcmfmac SDIO functions (level 2.5) hits a kernel or driver fault (oops, hang, chip not returning) on some kernel | Only after 9 failed checks, at most 3 per outage; strict validation of the SDIO functions (never the MMC host); descending unbind, ascending bind; `rebind-pending` marker, exit trap and `restore_pending` rebind; the guarded reboot at check 12 remains the fallback, and `--hw-watchdog` catches a kernel hang; `WATCHDOG_DRIVER_RESET=no` in a drop-in turns it off; commissioning test 16 |
+| R17 | Unbinding and rebinding the brcmfmac SDIO functions (level 2.5) hits a kernel or driver fault (oops, hang, chip not returning) on some kernel | Only after 9 failed checks, or after 6 when level 2 leaves wlan0 neither connected nor associated (§12.5), at most 3 per outage; strict validation of the SDIO functions (never the MMC host); descending unbind, ascending bind; `rebind-pending` marker, exit trap and `restore_pending` rebind; the guarded reboot at check 12 remains the fallback, and `--hw-watchdog` catches a kernel hang; `WATCHDOG_DRIVER_RESET=no` in a drop-in turns it off; commissioning test 16 |
 
 ---
 

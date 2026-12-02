@@ -94,6 +94,9 @@ case "$*" in
 	[[ ! -e $CTL/radio_on_fail ]] || exit 1
 	echo enabled >"$CTL/radio"
 	;;
+*"connection show"*) cat "$CTL/nmconns" 2>/dev/null ;;
+*"connection up"*) exit "$(cat "$CTL/nm_up_rc" 2>/dev/null || echo 0)" ;;
+*"device connect"*) exit "$(cat "$CTL/nm_connect_rc" 2>/dev/null || echo 0)" ;;
 *"device status"*)
 	# nmstate holds one state per line; each status query consumes one, the last one sticks.
 	s=$(head -n1 "$CTL/nmstate" 2>/dev/null || echo disconnected)
@@ -270,6 +273,9 @@ sys_usb() {
 writes() { grep -E '^write ' "$CTL/$1" || true; }
 
 # --- Harness -----------------------------------------------------------------
+WIFI=0b7e0a5e-0000-4000-8000-000000000001
+LOOP=0b7e0a5e-0000-4000-8000-000000000002
+UP="nmcli --wait 30 connection up uuid $WIFI ifname wlan0"
 FAILS=0
 SCEN=""
 EXTRA_ENV=()
@@ -283,6 +289,7 @@ fresh() {
 	echo 1 >"$CTL/ping_rc"
 	echo FAILED >"$CTL/neigh"
 	echo disconnected >"$CTL/nmstate"
+	printf '%s:802-11-wireless:yes:1700000000\n%s:loopback:no:1700000100\n' "$WIFI" "$LOOP" >"$CTL/nmconns"
 	echo "1200.00 1000.00" >"$CTL/uptime"
 	: >"$CTL/out"
 	status Off no no 6 0
@@ -369,15 +376,20 @@ hasnt all "nmcli device"
 hasnt all "radio wifi o"
 count all "nmcli radio wifi" 2
 run 1
-has last "nmcli --wait 30 device connect wlan0"
+has last "nmcli -t -f UUID,TYPE,AUTOCONNECT,TIMESTAMP connection show"
+has last "$UP"
+hasnt last "device connect"
 hasnt last "radio wifi off"
-has timeouts "-k 2 40 nmcli --wait 30 device connect wlan0"
+has timeouts "-k 2 40 $UP"
 has timeouts "-k 1 3 iw dev wlan0 set power_save off"
 run 2
 hasnt all "nmcli device"
 run 1
 has last "nmcli radio wifi off"
-has last "systemctl --no-block restart NetworkManager.service"
+# Not reconnected and not associated: level 2 resets the driver at once (reset 1 of 3).
+same "4 level 2 escalation writes" "$(writes last)" "$RESET"
+has out "level 2: wlan0 did not reconnect within 30s and is not associated with an access point; resetting the Wi-Fi driver now"
+count last "systemctl --no-block restart NetworkManager.service" 1
 hasnt last "systemctl restart NetworkManager.service"
 has timeouts "10 systemctl --no-block restart NetworkManager.service"
 has timeouts "5 systemctl is-active --quiet NetworkManager.service"
@@ -386,6 +398,7 @@ hasnt all "systemctl reboot"
 hasnt all "write "
 run 1
 same "4 level 2.5 writes" "$(writes last)" "$RESET"
+grep -qx 2 "$T/run/driver-resets" || fail "driver-resets is not 2 after checks 6 and 9"
 hasnt last "radio wifi off"
 run 2
 hasnt all "systemctl reboot"
@@ -409,10 +422,91 @@ absent "$T/run/radio-off"
 
 # 4c. L2 wait is bounded by WATCHDOG_RECONNECT_WAIT_SEC.
 fresh "4c l2 bounded"
+echo "$ASSOC" >"$CTL/iw_link"
 preset 5
 run 1
 sum=$(awk '$1 == "sleep" { s += $2 } END { print s + 0 }' "$CTL/last")
 [[ $sum -eq 35 ]] || fail "level 2 slept ${sum}s, want 35 (5 radio + 30 wait)"
+
+# 4d. L2 not reconnected but associated: the radio works, so NetworkManager is restarted and the
+# driver is left alone.
+fresh "4d l2 associated: no escalation"
+echo "$ASSOC" >"$CTL/iw_link"
+preset 5
+run 1
+same "4d writes" "$(writes last)" ""
+has out "restarting NetworkManager.service (nmcli rc=0, state=disconnected, waited 30s)"
+hasnt out "resetting the Wi-Fi driver now"
+absent "$T/run/driver-resets"
+
+# 4e. No escalation when level 2.5 is unavailable: the per-outage maximum is reached, it is turned
+# off, there is no brcmfmac SDIO chip, or the run budget is used up. Level 2.5 never falls back to
+# level 2 from there.
+fresh "4e l2 no escalation past the maximum"
+echo 3 >"$T/run/driver-resets"
+preset 5
+run 1
+same "4e writes" "$(writes last)" ""
+count last "nmcli radio wifi off" 1
+count last "systemctl --no-block restart NetworkManager.service" 1
+hasnt out "running level 2 instead"
+fresh "4e2 l2 no escalation when opted out"
+EXTRA_ENV=(WATCHDOG_DRIVER_RESET=no)
+preset 5
+run 1
+same "4e2 writes" "$(writes last)" ""
+has out "restarting NetworkManager.service (nmcli rc=0, state=disconnected"
+fresh "4e3 l2 no escalation with a USB adapter"
+sys_usb
+preset 5
+run 1
+same "4e3 writes" "$(writes last)" ""
+count last "nmcli radio wifi off" 1
+hasnt out "no brcmfmac SDIO Wi-Fi found"
+fresh "4e4 l2 no escalation without run budget"
+: >"$CTL/advance"
+EXTRA_ENV=(WATCHDOG_RUN_BUDGET_SEC=60)
+preset 5
+run 1
+same "4e4 writes" "$(writes last)" ""
+has out "restarting NetworkManager.service (nmcli rc=0, state=disconnected"
+
+# 4f. Level 1 brings up the most recently used autoconnect Wi-Fi profile by UUID.
+fresh "4f l1 picks the profile"
+B=0b7e0a5e-0000-4000-8000-00000000000b
+printf '%s\n' "0b7e0a5e-0000-4000-8000-00000000000a:802-11-wireless:yes:100" \
+	"$B:802-11-wireless:yes:300" "0b7e0a5e-0000-4000-8000-00000000000c:802-11-wireless:no:900" \
+	"0b7e0a5e-0000-4000-8000-00000000000d:802-3-ethernet:yes:999" "not-a-uuid:802-11-wireless:yes:950" \
+	"0b7e0a5e-0000-4000-8000-00000000000e:802-11-wireless:yes:" >"$CTL/nmconns"
+preset 2
+run 1
+has last "nmcli --wait 30 connection up uuid $B ifname wlan0"
+count last "connection up" 1
+hasnt out "level 1: nmcli"
+fresh "4f2 l1 without a Wi-Fi profile falls back to device connect"
+echo "$LOOP:loopback:no:1" >"$CTL/nmconns"
+preset 2
+run 1
+has last "nmcli --wait 30 device connect wlan0"
+hasnt last "connection up"
+fresh "4f3 l1 logs a failed connection up"
+echo 4 >"$CTL/nm_up_rc"
+preset 2
+run 1
+has out "level 1: nmcli connection up $WIFI failed (rc=4)"
+fresh "4f4 l1 logs a failed device connect"
+: >"$CTL/nmconns"
+echo 10 >"$CTL/nm_connect_rc"
+preset 2
+run 1
+has out "level 1: nmcli device connect failed (rc=10)"
+fresh "4f5 l1: the profile lookup hangs"
+echo "connection show" >"$CTL/nm_hang"
+preset 2
+run 1
+hasnt last "connection up"
+hasnt last "device connect"
+has last "systemctl --no-block restart NetworkManager.service"
 
 # 5. Next boot with the latch: no second reboot; L1/L2/L2.5 continue.
 fresh "5 latch after reboot"
@@ -422,9 +516,10 @@ reboot_sim
 : >"$CTL/out"
 run 12
 hasnt all "systemctl reboot"
-count all "nmcli --wait 30 device connect wlan0" 2
+count all "$UP" 2
 count all "nmcli radio wifi off" 1
-count all "write bus/sdio/drivers/brcmfmac/unbind mmc1:0001:2" 1
+# Check 6 escalates from level 2 to a driver reset, check 9 is level 2.5.
+count all "write bus/sdio/drivers/brcmfmac/unbind mmc1:0001:2" 2
 has out "the watchdog rebooted the system during the current outage"
 count out "the watchdog rebooted the system during the current outage" 1
 has out "no reboot: the watchdog already rebooted during this outage"
@@ -594,7 +689,7 @@ fresh "13 no route"
 run 3
 hasnt all "ping"
 has out "connectivity check failed for <no default gateway>"
-has last "nmcli --wait 30 device connect wlan0"
+has last "$UP"
 
 # 14. Explicit target.
 fresh "14 explicit target"
@@ -1037,7 +1132,9 @@ fresh "28 cadence"
 EXTRA_ENV=(WATCHDOG_ALLOW_REBOOT=no)
 run 27
 seq=$(grep -oE 'level (1|2|2\.5): (reconnecting|cycling|resetting)' "$CTL/out" | awk '{ printf "%s ", $2 }')
-same "28 levels" "$seq" "1: 2: 2.5: 1: 2: 2.5: 1: 2: 2.5: "
+# Not associated, so each level 2 escalates to a driver reset until the 3 per outage are used
+# (checks 6, 9, 15); from check 18 level 2.5 runs level 2 instead, which no longer escalates.
+same "28 levels" "$seq" "1: 2: 2.5: 2.5: 1: 2: 2.5: 2: 1: 2: 2: "
 count out "no reboot: reboots are disabled" 16
 fresh "29 dry run"
 EXTRA_ENV=(WATCHDOG_DRY_RUN=yes)
