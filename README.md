@@ -60,6 +60,7 @@ limited by law.
 ## Documentation
 
 - [Installation](docs/install.md)
+- [Home Assistant dashboard](docs/dashboard.md): one card with the status, mode buttons, timers and graphs
 - [SD Card Image Builder](tools/image-builder/README.md)
 - [Specification](docs/SPEC.md)
 - [Limitations](docs/limitations.md)

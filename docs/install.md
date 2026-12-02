@@ -294,8 +294,10 @@ Home Assistant should show a newly discovered **ESPHome** device called **EO Min
 If it doesn't appear, go to **Settings → Devices & services → Add integration → ESPHome** and enter the
 charger's IP address with port `6053`.
 
-The full list of entities is in the [specification](SPEC.md#96-entities). Use them in dashboards and
-automations, and add `sensor.eo_mini_pro_2_total_energy` to the Energy dashboard.
+For a ready-made card with the status, mode buttons, timers and power graphs, see
+[Home Assistant dashboard](dashboard.md). The full list of entities is in the
+[specification](SPEC.md#96-entities). Use them in dashboards and automations, and add
+`sensor.eo_mini_pro_2_total_energy` to the Energy dashboard.
 
 ### Restart from Home Assistant
 
