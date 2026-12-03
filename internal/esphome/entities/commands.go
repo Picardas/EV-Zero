@@ -37,6 +37,8 @@ func Decode(m proto.Message) (cmd model.Command, key uint32, err error) {
 			return model.SetTimerEnabled{Index: 1, Enabled: r.State}, r.Key, nil
 		case KeyRandomStartDelay:
 			return model.SetRandomStartDelay{On: r.State}, r.Key, nil
+		case KeyBoost:
+			return model.SetBoost{On: r.State}, r.Key, nil
 		}
 	case *apipb.NumberCommandRequest:
 		if e := lookup(r.Key, Number); e == nil {

@@ -31,6 +31,7 @@ func TestStatus(t *testing.T) {
 		suspended = eoproto.StateChargeSuspended
 		fault     = eoproto.StateMainsFault
 	)
+	list, _ := model.NewDispatchList([]model.Window{{Start: 1000, End: 2000}})
 	for _, tc := range []struct {
 		name string
 		s    *model.Snapshot
@@ -66,6 +67,39 @@ func TestStatus(t *testing.T) {
 		{"car not drawing", snap(model.ModeOn, suspended, func(s *model.Snapshot) { s.Desired, s.Applied = true, true }),
 			"Plugged in · waiting for car"},
 		{"about to start", snap(model.ModeOn, car, func(s *model.Snapshot) { s.Desired = true }), "Plugged in"},
+		{"F1_18 charging on Boost", snap(model.ModeTimer, charging, func(s *model.Snapshot) {
+			s.Boost, s.Desired, s.Applied = true, true, true
+		}), "Charging · Boost"},
+		{"F1_18 charging on the fallback timer", snap(model.ModeSmart, charging, func(s *model.Snapshot) {
+			s.SmartFallback, s.Desired, s.Applied = true, true, true
+		}), "Charging · no plan, on timer"},
+		{"F1_18 charging in a dispatch window", snap(model.ModeSmart, charging, func(s *model.Snapshot) {
+			s.Settings.Dispatches, s.Desired, s.Applied = list, true, true
+		}), "Charging"},
+		{"F1_18 smart waiting for clock", snap(model.ModeSmart, car, func(s *model.Snapshot) {
+			s.Settings.Dispatches, s.ClockTrusted = list, false
+		}), "Plugged in · waiting for clock"},
+		{"F1_18 next dispatch", snap(model.ModeSmart, car, func(s *model.Snapshot) {
+			s.Settings.Dispatches, s.NextDispatchMinute = list, 23*60+30
+		}), "Plugged in · next dispatch 23:30"},
+		{"F1_18 fallback, timer later", snap(model.ModeSmart, car, func(s *model.Snapshot) {
+			s.SmartFallback = true
+		}), "Plugged in · no plan · charges from 22:00"},
+		{"F1_18 fallback, no timers", snap(model.ModeSmart, car, func(s *model.Snapshot) {
+			s.SmartFallback, s.Settings.Timers = true, [2]model.Timer{}
+		}), "Plugged in · no plan · no timers on"},
+		{"F1_18 fallback start delay", snap(model.ModeSmart, car, func(s *model.Snapshot) {
+			s.SmartFallback, s.Desired, s.StartDelayPending, s.StartDelayRemaining = true, true, true, 90*time.Second
+		}), "Plugged in · starts within 2 min"},
+		{"F1_18 Boost before the hold-off ends", snap(model.ModeTimer, car, func(s *model.Snapshot) {
+			s.Boost, s.Desired = true, true
+		}), "Plugged in"},
+		{"F1_18 smart, car not drawing", snap(model.ModeSmart, suspended, func(s *model.Snapshot) {
+			s.Settings.Dispatches, s.Desired, s.Applied = list, true, true
+		}), "Plugged in · waiting for car"},
+		{"F1_18 smart, car full", snap(model.ModeSmart, complete, func(s *model.Snapshot) {
+			s.Settings.Dispatches, s.Desired, s.Applied = list, true, true
+		}), "Plugged in · charge complete"},
 	} {
 		if got := Status(tc.s); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)

@@ -29,6 +29,10 @@ cpu_temp:           -
 wifi_rssi:          -
 start_delay:        on (none pending)
 api_sessions:       0
+boost:              off
+smart_plan:         -
+dispatches:         0
+list_received:      -
 
 >>> 'timer\n'
 OK mode=Timer
@@ -96,6 +100,10 @@ cpu_temp:           -
 wifi_rssi:          -
 start_delay:        on (none pending)
 api_sessions:       0
+boost:              off
+smart_plan:         -
+dispatches:         0
+list_received:      -
 
 >>> 'on\n'
 OK mode=On
@@ -117,6 +125,33 @@ ERR unknown command (try: status, off, on, timer, reset, t1, t2)
 
 >>> 'reboot\n'
 ERR unknown command (try: status, off, on, timer, reset, t1, t2)
+
+>>> 'smart\n'
+OK mode=Smart
+
+>>> 'boost on\n'
+OK boost on
+
+>>> 'boost off\n'
+OK boost off
+
+>>> 'boost\n'
+ERR usage: boost on|off
+
+>>> 'dispatch 2030-01-01T23:30:00Z/2030-01-02T05:30:00Z 2030-01-02T13:00:00Z/2030-01-02T13:30:00Z\n'
+OK dispatches set (2 held)
+
+>>> 'dispatch clear\n'
+OK dispatches cleared
+
+>>> 'dispatch tomorrow\n'
+ERR usage: dispatch clear | dispatch START/END [START/END ...]
+
+>>> 'off\n'
+OK mode=Off
+
+>>> 'boost on\n'
+ERR invalid command: Boost needs mode Timer or Smart
 
 >>> 'status\n'
 version:            0.0.0-dev
@@ -145,3 +180,7 @@ cpu_temp:           -
 wifi_rssi:          -
 start_delay:        on (none pending)
 api_sessions:       0
+boost:              off
+smart_plan:         -
+dispatches:         0
+list_received:      -

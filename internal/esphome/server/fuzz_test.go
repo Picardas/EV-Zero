@@ -31,6 +31,14 @@ func FuzzMessage(f *testing.F) {
 	seed(&apipb.SwitchCommandRequest{Key: entities.KeyTimer2Enabled, State: true})
 	seed(&apipb.ButtonCommandRequest{Key: entities.KeyResetBridge})
 	seed(&apipb.ButtonCommandRequest{Key: entities.KeyRestart})
+	seed(&apipb.ExecuteServiceRequest{Key: entities.KeySetDispatches, Args: []*apipb.ExecuteServiceArgument{
+		{StringArray: []string{"2026-12-02T23:30:00Z"}}, {StringArray: []string{"2026-12-03T00:30:00Z"}}}})
+	var starts, ends []string
+	for i := 0; i < 17; i++ {
+		starts, ends = append(starts, "2026-12-02T23:30:00Z"), append(ends, "2026-12-03T00:30:00Z")
+	}
+	seed(&apipb.ExecuteServiceRequest{Key: entities.KeySetDispatches, Args: []*apipb.ExecuteServiceArgument{
+		{StringArray: starts}, {StringArray: ends}}})
 	seed(&apipb.ListEntitiesRequest{})
 	seed(&apipb.DeviceInfoRequest{})
 	seed(&apipb.DisconnectRequest{})

@@ -4,7 +4,8 @@ One card for the charger, made only of Home Assistant's built-in cards:
 
 - **Status:** what the charger is doing, for example `Charging` or `Plugged in · charges from 22:00`
   ([SPEC §9.6.1](SPEC.md#961-status)).
-- **Charge mode:** Off, On and Timer as three buttons.
+- **Charge mode:** Off, On, Timer and Smart as four buttons.
+- **Boost:** tap to supply power now in Timer or Smart mode. It turns itself off (see [Smart mode](smart-mode.md)).
 - **Timers:** tap **Timer 1** or **Timer 2** to turn it on or off, and **From** or **To** to change the time.
 - **Session energy**, **charging power** over the last 12 hours, and **energy per day** over the last 14 days.
 
@@ -39,6 +40,27 @@ cards:
           - "Off"
           - "On"
           - "Timer"
+          - "Smart"
+  - type: tile
+    entity: switch.eo_mini_pro_2_boost
+    name: Boost
+    tap_action:
+      action: toggle
+  - type: conditional
+    conditions:
+      - condition: state
+        entity: select.eo_mini_pro_2_charge_mode
+        state: Smart
+    card:
+      type: entities
+      title: Dispatch plan
+      entities:
+        - entity: sensor.eo_mini_pro_2_dispatch_windows
+          name: Slots held
+        - entity: sensor.eo_mini_pro_2_next_dispatch_start
+          name: Next slot starts
+        - entity: sensor.eo_mini_pro_2_next_dispatch_end
+          name: Next slot ends
   - type: grid
     columns: 3
     square: false
@@ -87,6 +109,8 @@ cards:
 ```
 
 `"Off"` and `"On"` are quoted, because YAML reads them unquoted as false and true.
+
+The **Dispatch plan** block only shows in Smart mode and needs **Dispatch Windows**, **Next Dispatch Start** and **Next Dispatch End** enabled; delete it if you do not use Smart mode.
 
 ## Different times on different days
 

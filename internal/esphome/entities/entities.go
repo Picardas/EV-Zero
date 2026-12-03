@@ -75,6 +75,8 @@ type Entity struct {
 	StateClass  apipb.SensorStateClass
 	Decimals    int32 // sensor accuracy_decimals
 	Category    apipb.EntityCategory
+	// DisabledByDefault: hidden in Home Assistant until the user enables it (SPEC §9.6, Dis column).
+	DisabledByDefault bool
 
 	Min, Max, Step float32          // number
 	Mode           apipb.NumberMode // number
@@ -130,30 +132,30 @@ func (e *Entity) ListMessage() proto.Message {
 	switch e.Platform {
 	case Select:
 		return &apipb.ListEntitiesSelectResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
-			Icon: e.Icon, Options: e.Options, EntityCategory: e.Category}
+			Icon: e.Icon, Options: e.Options, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault}
 	case Switch:
 		return &apipb.ListEntitiesSwitchResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
-			Icon: e.Icon, EntityCategory: e.Category, DeviceClass: e.DeviceClass}
+			Icon: e.Icon, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault, DeviceClass: e.DeviceClass}
 	case Time:
 		return &apipb.ListEntitiesTimeResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
-			Icon: e.Icon, EntityCategory: e.Category}
+			Icon: e.Icon, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault}
 	case Number:
 		return &apipb.ListEntitiesNumberResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
-			Icon: e.Icon, MinValue: e.Min, MaxValue: e.Max, Step: e.Step, EntityCategory: e.Category,
+			Icon: e.Icon, MinValue: e.Min, MaxValue: e.Max, Step: e.Step, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault,
 			UnitOfMeasurement: e.Unit, Mode: e.Mode, DeviceClass: e.DeviceClass}
 	case Button:
 		return &apipb.ListEntitiesButtonResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
-			Icon: e.Icon, EntityCategory: e.Category, DeviceClass: e.DeviceClass}
+			Icon: e.Icon, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault, DeviceClass: e.DeviceClass}
 	case TextSensor:
 		return &apipb.ListEntitiesTextSensorResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
-			Icon: e.Icon, EntityCategory: e.Category, DeviceClass: e.DeviceClass}
+			Icon: e.Icon, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault, DeviceClass: e.DeviceClass}
 	case Sensor:
 		return &apipb.ListEntitiesSensorResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
 			Icon: e.Icon, UnitOfMeasurement: e.Unit, AccuracyDecimals: e.Decimals,
-			DeviceClass: e.DeviceClass, StateClass: e.StateClass, EntityCategory: e.Category}
+			DeviceClass: e.DeviceClass, StateClass: e.StateClass, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault}
 	case BinarySensor:
 		return &apipb.ListEntitiesBinarySensorResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
-			DeviceClass: e.DeviceClass, Icon: e.Icon, EntityCategory: e.Category}
+			DeviceClass: e.DeviceClass, Icon: e.Icon, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault}
 	}
 	return nil
 }

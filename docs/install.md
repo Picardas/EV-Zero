@@ -182,7 +182,7 @@ have opt-out flags; the NTP dispatcher hook is always installed):
   - It reboots the Pi only as a last resort: at most once per outage, from the 12th failed check (about 28
     minutes into the outage), and only if Wi-Fi itself is down, meaning not connected **and** not associated
     with your access point. It never reboots while the car is charging, while the mode is **On** (which comes
-    back as Off after a restart), or in Timer mode with a car plugged in and the clock trusted (a reboot loses
+    back as Off after a restart), while **Boost** is on, or in Timer or Smart mode with a car plugged in and the clock trusted (a reboot loses
     clock trust, see [Clock and Timer mode](#clock-and-timer-mode)). If Wi-Fi is up but the router or internet
     is down, a reboot can't help, so it doesn't reboot.
   - The target must be an **IPv4 address**; hostnames are refused. If an older install saved a hostname, an
@@ -286,6 +286,8 @@ while the clock is **trusted**, meaning NTP has synced it on this boot within th
 If charging must keep to the windows, make sure the charger can reach its time server soon after a reboot.
 In mode Off it does not charge.
 
+Smart mode follows the same rules: with a trusted clock it follows its list of slots, or the timers when the list is empty; with an untrusted clock it waits 5 minutes after boot and then charges.
+
 ## 5. Add it to Home Assistant
 
 Home Assistant should show a newly discovered **ESPHome** device called **EO Mini Pro 2**. Choose
@@ -298,6 +300,8 @@ For a ready-made card with the status, mode buttons, timers and power graphs, se
 [Home Assistant dashboard](dashboard.md). The full list of entities is in the
 [specification](SPEC.md#96-entities). Use them in dashboards and automations, and add
 `sensor.eo_mini_pro_2_total_energy` to the Energy dashboard.
+
+To follow charging slots planned by your supplier, see [Smart mode](smart-mode.md). Its extra entities are added disabled; that page says which to enable.
 
 ### Restart from Home Assistant
 
@@ -360,6 +364,8 @@ version is kept, and you can switch back to it with:
 ```sh
 ssh <user>@ev-zero.local sudo /usr/local/share/ev-zero/install.sh --rollback
 ```
+
+A version before Smart mode reads `mode=Smart` in the state file as Off, with a warning in the log, and drops the dispatch list when it next saves. Set the mode again after rolling back.
 
 ## Uninstall
 

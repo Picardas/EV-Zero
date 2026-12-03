@@ -22,11 +22,14 @@
 - **Not regulation-compliant.** EV-Zero does not make a charger compliant with the Electric Vehicles (Smart
   Charge Points) Regulations 2021.
 - **Fixed current.** The charging current is the board's hardware maximum and cannot be adjusted.
-- **Timer windows depend on NTP.** The Pi Zero W has no battery-backed clock. If NTP has not synced the clock on
+- **Timer windows and Smart mode's slots depend on NTP.** The Pi Zero W has no battery-backed clock. If NTP has not synced the clock on
   the current boot, for example after a power cut while the router is down, or has not synced it for 7 days,
   Timer mode charges at the fixed maximum instead of on schedule. After a boot, it waits 5 minutes first.
   EV-Zero does not measure how far the clock drifts while it is offline, and it does not notice a manual
   change of the clock. See [install.md](install.md#clock-and-timer-mode).
+- **Smart is only the name of a mode.** It does not make the charger a smart charge point under the Regulations, and nothing in this project claims that it meets them.
+- **Smart mode depends on Home Assistant for the plan.** The charger never contacts the supplier. It follows the last list it was sent; a slot planned or cancelled while Home Assistant or Wi-Fi is down is not seen until they are back. With no slot held it follows its timers.
+- **The charger cannot see why the car is not charging.** In Smart mode it only allows or blocks power; the supplier and the car decide the rest.
 - **IPv4 only** for the Home Assistant connection.
 - **Restart from Home Assistant reboots the whole Pi.** It stops any charge, the charger is offline for about a
   minute, and mode On comes back as Off. There is no button to restart only the EV-Zero service. See

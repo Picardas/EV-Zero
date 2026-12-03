@@ -4,6 +4,7 @@ package state
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -353,11 +354,13 @@ func FuzzStateFile(f *testing.F) {
 	f.Add(exampleFile(f))
 	f.Add(formatSettings(model.DefaultSettings()))
 	f.Add(Format(File{Settings: model.DefaultSettings(), Clock: model.ClockSync{BootID: testBootID, Boottime: time.Hour}}))
+	f.Add([]byte("mode=Smart\ndispatch=2026-12-02T23:30:00Z/2026-12-03T05:30:00Z\ndispatch=2026-12-01T01:00:00+01:00/2026-12-01T02:00:00Z\n"))
+	f.Add([]byte("dispatch=9999-12-31T22:00:00Z/9999-12-31T23:59:59Z\n"))
 	f.Add([]byte("mode=On\r\nt1_start=1439\r\nvoltage_correction=1e308\n=\n==\nrandom_start_delay=1"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		file, _ := Parse(data)
 		s := file.Settings
-		if s.Mode == model.ModeOn || s.Mode > model.ModeTimer {
+		if s.Mode == model.ModeOn || s.Mode > model.ModeSmart {
 			t.Fatalf("mode %v", s.Mode)
 		}
 		for _, tm := range s.Timers {
@@ -378,4 +381,82 @@ func FuzzStateFile(f *testing.F) {
 			t.Fatalf("round trip %q -> %q (%q)", out, Format(f2), warns)
 		}
 	})
+}
+
+func smartSettings(t *testing.T) model.Settings {
+	t.Helper()
+	d, err := model.NewDispatchList([]model.Window{
+		{Start: 1796254200, End: 1796275800},
+		{Start: 1796300000, End: 1796310000},
+		{Start: 1796200000, End: 1796210000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := model.DefaultSettings()
+	s.Mode = model.ModeSmart
+	s.Dispatches = d
+	return s
+}
+
+func TestF1_5_DispatchRoundTrip(t *testing.T) {
+	s := smartSettings(t)
+	out := Format(File{Settings: s})
+	f, warns := Parse(out)
+	if len(warns) != 0 || f.Settings != s {
+		t.Fatalf("round trip: %v, %+v", warns, f.Settings)
+	}
+	text := string(out)
+	if !strings.Contains(text, "mode=Smart\n") || strings.Count(text, "dispatch=") != 3 {
+		t.Fatalf("file text %q", text)
+	}
+	prev := -1
+	for _, w := range s.Dispatches.Windows() {
+		i := strings.Index(text, "dispatch="+w.String())
+		if i <= prev {
+			t.Fatalf("windows not in start order: %q", text)
+		}
+		prev = i
+	}
+}
+
+func TestF1_5_SmartPersists(t *testing.T) {
+	for _, m := range []string{"Smart", "smart"} {
+		f, warns := Parse([]byte("version=1\nmode=" + m + "\n"))
+		if len(warns) != 0 || f.Settings.Mode != model.ModeSmart {
+			t.Errorf("mode=%s: %v, %v", m, f.Settings.Mode, warns)
+		}
+	}
+}
+
+func TestF1_24_OldFileLoadsSilently(t *testing.T) {
+	f, warns := Parse(exampleFile(t))
+	if len(warns) != 0 || f.Settings.Dispatches != (model.DispatchList{}) {
+		t.Errorf("warnings %q, list %+v", warns, f.Settings.Dispatches)
+	}
+}
+
+func TestF1_9_DispatchInvalidInFile(t *testing.T) {
+	const good = "dispatch=2026-12-02T23:30:00Z/2026-12-03T05:30:00Z\n"
+	var many strings.Builder
+	for i := 0; i < 17; i++ {
+		fmt.Fprintf(&many, "dispatch=%s\n", model.Window{Start: int64(1000 + i*100), End: int64(1050 + i*100)})
+	}
+	cases := map[string]string{
+		"17 lines":      many.String(),
+		"unparsable":    good + "dispatch=nonsense\n" + good,
+		"end before":    good + "dispatch=2026-12-03T05:30:00Z/2026-12-02T23:30:00Z\n",
+		"18 lines":      many.String() + many.String(),
+		"bad then many": "dispatch=x\n" + many.String(),
+	}
+	for name, body := range cases {
+		f, warns := Parse([]byte("version=1\nmode=Smart\nt1_start=425\n" + body + "voltage_correction=90.00\n"))
+		if len(warns) != 1 || !strings.HasPrefix(warns[0], "state file: invalid dispatch list (ignored): ") {
+			t.Errorf("%s: warnings %q", name, warns)
+		}
+		if f.Settings.Dispatches != (model.DispatchList{}) || f.Settings.Mode != model.ModeSmart ||
+			f.Settings.Timers[0].Start != 425 || f.Settings.VoltageCorrection != 90 {
+			t.Errorf("%s: settings %+v", name, f.Settings)
+		}
+	}
 }

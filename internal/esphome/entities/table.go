@@ -15,40 +15,45 @@ import (
 // Entity keys (SPEC §9.6): 0x1xxx config and control, 0x2xxx main sensors, 0x3xxx binary
 // sensors, 0x4xxx diagnostics.
 const (
-	KeyChargeMode          = 0x1001
-	KeyTimer1Enabled       = 0x1010
-	KeyTimer1Start         = 0x1011
-	KeyTimer1End           = 0x1012
-	KeyTimer2Enabled       = 0x1020
-	KeyTimer2Start         = 0x1021
-	KeyTimer2End           = 0x1022
-	KeyVoltageCorrection   = 0x1030
-	KeyResetBridge         = 0x1040
-	KeyRandomStartDelay    = 0x1050
-	KeyRestart             = 0x1060
-	KeyChargerState        = 0x2001
-	KeyChargingCurrent     = 0x2002
-	KeyMainsVoltage        = 0x2003
-	KeyChargingPower       = 0x2004
-	KeyMainsFrequency      = 0x2005
-	KeySessionEnergy       = 0x2006
-	KeyTotalEnergy         = 0x2007
-	KeyStatus              = 0x2008
-	KeyCableConnected      = 0x3001
-	KeyVehicleConnected    = 0x3002
-	KeyChargingActive      = 0x3003
-	KeyMainsFault          = 0x3004
-	KeyControllerConnected = 0x3005
-	KeyClockSynced         = 0x3006
-	KeyCPUTemperature      = 0x4001
-	KeyWiFiSignal          = 0x4002
-	KeyRS485Errors         = 0x4003
-	KeyFirmwareVersion     = 0x4004
-	KeyPilotCurrentLimit   = 0x4005
-	KeyWatchdogTimeout     = 0x4006
-	KeyWatchdogCurrent     = 0x4007
-	KeyHardwareMaxCurrent  = 0x4008
-	KeyStartDelayRemaining = 0x4009
+	KeyChargeMode             = 0x1001
+	KeyTimer1Enabled          = 0x1010
+	KeyTimer1Start            = 0x1011
+	KeyTimer1End              = 0x1012
+	KeyTimer2Enabled          = 0x1020
+	KeyTimer2Start            = 0x1021
+	KeyTimer2End              = 0x1022
+	KeyVoltageCorrection      = 0x1030
+	KeyResetBridge            = 0x1040
+	KeyRandomStartDelay       = 0x1050
+	KeyRestart                = 0x1060
+	KeyBoost                  = 0x1070
+	KeyChargerState           = 0x2001
+	KeyChargingCurrent        = 0x2002
+	KeyMainsVoltage           = 0x2003
+	KeyChargingPower          = 0x2004
+	KeyMainsFrequency         = 0x2005
+	KeySessionEnergy          = 0x2006
+	KeyTotalEnergy            = 0x2007
+	KeyStatus                 = 0x2008
+	KeyNextDispatchStart      = 0x2010
+	KeyNextDispatchEnd        = 0x2011
+	KeyDispatchWindows        = 0x2012
+	KeyDispatchesLastReceived = 0x2013
+	KeyCableConnected         = 0x3001
+	KeyVehicleConnected       = 0x3002
+	KeyChargingActive         = 0x3003
+	KeyMainsFault             = 0x3004
+	KeyControllerConnected    = 0x3005
+	KeyClockSynced            = 0x3006
+	KeyCPUTemperature         = 0x4001
+	KeyWiFiSignal             = 0x4002
+	KeyRS485Errors            = 0x4003
+	KeyFirmwareVersion        = 0x4004
+	KeyPilotCurrentLimit      = 0x4005
+	KeyWatchdogTimeout        = 0x4006
+	KeyWatchdogCurrent        = 0x4007
+	KeyHardwareMaxCurrent     = 0x4008
+	KeyStartDelayRemaining    = 0x4009
 )
 
 var missing = State{Missing: true}
@@ -57,6 +62,14 @@ func num(v float64) State  { return State{Num: v} }
 func flag(b bool) State    { return State{Bool: b} }
 func text(t string) State  { return State{Text: t} }
 func clock(m uint16) State { return State{Minute: m} }
+
+// stamp is the time as text, or missing if unix is 0 (SPEC §9.5).
+func stamp(unix int64) State {
+	if unix == 0 {
+		return missing
+	}
+	return text(model.FormatTime(unix))
+}
 
 // board gates a value on controller_connected (SPEC §9.5).
 func board(f func(s *model.Snapshot) State) func(s *model.Snapshot) State {
@@ -110,7 +123,7 @@ func timerEnd(i int) func(s *model.Snapshot) State {
 // table is SPEC §9.6, in that order. Adding an entity takes one row plus a Snapshot field.
 var table = []Entity{
 	{Key: KeyChargeMode, Platform: Select, Name: "Charge Mode", ObjectID: "charge_mode", Icon: "mdi:ev-station",
-		Options: []string{"Off", "On", "Timer"},
+		Options: []string{"Off", "On", "Timer", "Smart"},
 		get:     func(s *model.Snapshot) State { return text(s.Settings.Mode.String()) }},
 	{Key: KeyTimer1Enabled, Platform: Switch, Name: "Timer 1 Enabled", ObjectID: "timer_1_enabled", Icon: "mdi:clock-outline",
 		Category: CatConfig, get: timerEnabled(0)},
@@ -215,4 +228,28 @@ var table = []Entity{
 	// What the charger is doing, in words (SPEC §9.6.1). Never missing: it says when the board is lost.
 	{Key: KeyStatus, Platform: TextSensor, Name: "Status", ObjectID: "status", Icon: "mdi:ev-station",
 		get: func(s *model.Snapshot) State { return text(Status(s)) }},
+	{Key: KeyBoost, Platform: Switch, Name: "Boost", ObjectID: "boost", Icon: "mdi:rocket-launch",
+		get: func(s *model.Snapshot) State { return flag(s.Boost) }},
+	{Key: KeyNextDispatchStart, Platform: TextSensor, Name: "Next Dispatch Start", ObjectID: "next_dispatch_start",
+		DeviceClass: "timestamp", DisabledByDefault: true,
+		get: func(s *model.Snapshot) State {
+			if s.Settings.Dispatches.N == 0 {
+				return missing
+			}
+			return stamp(s.Settings.Dispatches.W[0].Start)
+		}},
+	{Key: KeyNextDispatchEnd, Platform: TextSensor, Name: "Next Dispatch End", ObjectID: "next_dispatch_end",
+		DeviceClass: "timestamp", DisabledByDefault: true,
+		get: func(s *model.Snapshot) State {
+			if s.Settings.Dispatches.N == 0 {
+				return missing
+			}
+			return stamp(s.Settings.Dispatches.W[0].End)
+		}},
+	{Key: KeyDispatchWindows, Platform: Sensor, Name: "Dispatch Windows", ObjectID: "dispatch_windows",
+		Icon: "mdi:calendar-clock", StateClass: SCMeasurement, Decimals: 0, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State { return num(float64(s.Settings.Dispatches.N)) }},
+	{Key: KeyDispatchesLastReceived, Platform: TextSensor, Name: "Dispatches Last Received",
+		ObjectID: "dispatches_last_received", DeviceClass: "timestamp", Category: CatDiag, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State { return stamp(s.DispatchesReceived) }},
 }

@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| Version | 0.5 |
+| Version | 0.6 |
 | Status | Describes the implementation in this repository. Behaviour changes update this document in the same commit. |
-| Date | 2026-11-29 |
+| Date | 2026-12-03 |
 
 EV-Zero is a single, statically linked **Go** daemon for the **EO Mini Pro 2** EV charger (Raspberry Pi Zero W).
 It drives the charger's controller board over the on-board RS-485 link. It exposes control **only** through the
@@ -41,6 +41,7 @@ EO Charging.
 | D10 | Wording and conduct | Prominent disclaimer and non-affiliation statements, no claims such as "safe" or "compliant", and a non-commercial project (§15.4). |
 | D11 | Clock trust | Timer mode follows its windows while the clock is **trusted**: an NTP sync was observed on the current boot within the last 7 days, by `CLOCK_BOOTTIME`, and the record survives daemon restarts but not reboots. With an untrusted clock, Timer mode **fails open** after a 5 min boot grace and charges at the board maximum, without the randomised start delay. The Clock Synced entity reports trust (§8.1.1). |
 | D12 | Reboot from HA | A **Restart** button (key 0x1060, as ESPHome's restart button) reboots the Pi, so neither SSH nor the breaker is needed. The daemon stays unprivileged: it creates a request file, and a path-activated helper unit with `SuccessAction=reboot` has systemd reboot cleanly (§8.8). No polkit, no sudo, no setuid. The charge stops first. No "restart service only" button. |
+| D13 | Smart mode and Boost | A fourth mode, **Smart**, supplies power inside dispatch windows that Home Assistant passes on through an ESPHome action: at most 16, saved in the state file, each used once. With no current or future window it is Timer mode; with an untrusted clock it follows D11. A **Boost** switch supplies power now in Timer and Smart; it is never saved and ends by itself (§8.9). |
 
 ### 0.2 Scope
 
@@ -59,18 +60,18 @@ EO Charging.
 1. Reproducible build from this repo with one command on Linux (x86_64 or arm64). The output is a static ARMv6 binary for
    the Pi Zero W, installed on a **clean Raspberry Pi OS Lite (32-bit) image** (Debian 13 trixie base, `armv6l`).
 2. Core functions:
-   - Off / On / Timer modes;
+   - Off / On / Timer / Smart modes and a Boost switch;
    - two daily timers that can cross midnight;
    - live measurements and diagnostics in HA.
 3. Safety first:
    - validate every board reply;
    - fail to 0 A on fault, comms loss, shutdown and crash;
-   - in Timer mode, follow the windows only while the clock is trusted (§8.1.1). With an untrusted clock, fail
+   - in Timer and Smart mode, follow the windows and the dispatch list only while the clock is trusted (§8.1.1). With an untrusted clock, fail
      open and charge after a 5 min boot grace, so a lost clock never leaves the car uncharged.
 4. A small, idiomatic, well-tested codebase. Pure logic is separated from I/O and tested on the host. The
    network-facing parsers are memory-safe and fuzzed.
 5. A full mock mode, so development and CI need no charger.
-6. **Autonomy:** modes and timers run locally on the charger. Charging continues on schedule while Home
+6. **Autonomy:** modes, timers and the dispatch list run locally on the charger. Charging continues on schedule while Home
    Assistant or the network is down.
 
 **Non-goals:**
@@ -203,11 +204,11 @@ ev-zero/
     logx/                 levelled stderr logger plus ring buffer (SubscribeLogs)
     model/                shared types: modes, settings, commands, Snapshot
     eoproto/              PURE: MCU frames, reply validation, record parse, conversions, state names
-    controller/           core.go is PURE (modes, timers, hold-off, safety, energy); runner.go is the goroutine
+    controller/           core.go is PURE (modes, timers, Smart mode, Boost, hold-off, safety, energy); runner.go is the goroutine
     state/                state file and identity file (§8.6, §8.6.1) load/save
     backend/              Backend interface
     backend/hw/           spidev, GPIO chardev v2, SC16IS7xx
-    backend/mock/         simulated board with scenarios
+    backend/mock/         simulated board with scenarios, and a simulated clock (§13.3)
     sysinfo/              clock sync (adjtimex), CLOCK_BOOTTIME, boot_id, CPU temp, RSSI, MAC (wlan0's
                           permanent address via ETHTOOL_GPERMADDR, "permaddr", §9.7)
     reboot/               reboot request file for ev-zero-reboot.path (§8.8)
@@ -225,7 +226,7 @@ ev-zero/
   tools/                  esphome_client.py (independent interop client)
   tools/image-builder/    build-image.sh, chroot-setup.sh, verify-image.sh: ready-to-flash SD card image
                           (README inside)
-  docs/                   SPEC.md, install.md, limitations.md
+  docs/                   SPEC.md, install.md, limitations.md, dashboard.md, smart-mode.md
   docs/reference/         pinned ESPHome api.proto; test vectors and their generators (read directly by tests)
   .github/workflows/ci.yml
 ```
@@ -250,11 +251,13 @@ ev-zero/
 ```
 ev-zero <command> [options]
 
-  daemon   [--mock] [--port N] [--key PATH] [--state PATH] [--sock PATH]
+  daemon   [--mock [--mock-fresh-boot]] [--port N] [--key PATH] [--state PATH] [--sock PATH]
            [--spi DEV] [--gpio CHIP] [--pin N] [-v]
-  status | off | on | timer | reset            [--sock PATH]
+  status | off | on | timer | smart | reset    [--sock PATH]
   t1|t2 on|off [HH:MM HH:MM]                   [--sock PATH]
   delay on|off                                 [--sock PATH]
+  boost on|off                                 [--sock PATH]
+  dispatch clear | START/END [START/END ...]   [--sock PATH]   # RFC 3339 times (§10)
   mock <scenario>                              [--sock PATH]   # daemon run with --mock (§10)
   probe        [--mock] [--count N] [-v] [--spi DEV] [--gpio CHIP] [--pin N]
                # discover + one duty-0 poll, print record; --count N adds N-1 polls at the tick
@@ -274,6 +277,9 @@ ev-zero <command> [options]
 | `--gpio` | `/dev/gpiochip0` |
 | `--pin` | 16 |
 | `-v` | Debug logging |
+
+`--mock-fresh-boot` (only with `--mock`) starts the simulated clock as after a boot: unsynced, with a new
+boot id and uptime 0 (§13.3).
 
 Exit codes:
 - 0: OK.
@@ -496,19 +502,22 @@ A tick runs every **2000 ms**, and immediately after any accepted command. Each 
    - `clock_synced` (raw): `unix.Adjtimex` with modes 0 reports synced iff `ret != TIME_ERROR` and `STA_UNSYNC`
      is clear. It feeds clock trust (§8.1.1), which gives `clock_trusted` and `fail_open`.
    - local minute-of-day from `time.Now().In(time.Local)` (`/etc/localtime` or `$TZ`).
+   - the wall-clock time of the tick, used only while the clock is trusted: for dispatch windows (§8.9).
    - every 10 s: CPU temperature (`/sys/class/thermal/thermal_zone0/temp` ÷ 1000) and Wi-Fi RSSI (the
      `wlan0` level in `/proc/net/wireless`). Unreadable values become missing.
 2. **Desired state:**
    - Off → 0;
    - On → 1;
-   - Timer → `clock_trusted ? (T1 active || T2 active) : fail_open` (§8.1.1).
+   - Timer → `clock_trusted ? (T1 active || T2 active) : fail_open` (§8.1.1);
+   - Smart → the table in §8.9.2;
+   - Boost on (§8.9.3) → 1 in Timer and Smart.
 3. **Applied state** (`applied`) starts from `desired`:
-   - **Timer hold-off:** in Timer mode, a timer-driven change of `applied` waits until 15 s after the
-     previous change.
+   - **Timer hold-off:** in Timer and Smart mode, a change of `applied` waits until 15 s after the
+     previous change. In Smart mode this covers dispatch starts and ends, and Boost.
    - **Start-up hold-off:** no non-zero duty until 15 s after process start, in any mode. This prevents
      contactor cycling in a crash loop.
-   - **Randomised start delay** (§8.2.1): in Timer mode, a timer-driven start (0 → 1) also waits for that
-     window's random delay.
+   - **Randomised start delay** (§8.2.1): a timer-driven start (0 → 1) in Timer mode or in Smart mode's
+     fallback (§8.9.2) also waits for that window's random delay.
    - **Immediate overrides to 0** with no hold-off: mode Off, mains fault (3/4), comms lost, shutdown, and the
      reboot hold (§8.8).
    - Mode changes take effect on the next tick.
@@ -538,9 +547,10 @@ the clock is **trusted**. The logic is the pure `controller.ClockTrust`, owned b
 - **Restarts and reboots.** The record is persisted in the state file (§8.6), so a daemon restart or update
   keeps trust. A record with another boot_id, or with a boottime ahead of the current one, is ignored. After
   any reboot or power cut the clock is therefore untrusted until adjtimex reports synced again, whatever the
-  file says. A reboot therefore discards trust, which is why the Wi-Fi watchdog does not reboot in Timer mode
+  file says. A reboot therefore discards trust, which is why the Wi-Fi watchdog does not reboot in Timer or Smart mode
   with a trusted clock and a vehicle connected (§12.5).
 - **Untrusted clock in Timer mode:**
+  Smart mode follows the same rule (§8.9.2): where this section says Timer mode, it applies to Smart mode too.
   - **Boot grace.** No charge while `CLOCK_BOOTTIME < 5 min` (`config.ClockUntrustedGrace`). A whole-house
     power cut also reboots the router, which takes 2–3 min. To prevent `systemd-timesyncd` from sitting in
     exponential retry backoff after Wi-Fi comes up (which can otherwise delay the first sync past the 5 min
@@ -558,7 +568,7 @@ the clock is **trusted**. The logic is the pure `controller.ClockTrust`, owned b
   - Modes On and Off are unchanged. Off never charges.
 - **No `CLOCK_BOOTTIME`** (non-Linux builds, or a syscall error): trust is the raw adjtimex state, and Timer
   mode never fails open. This is the old behaviour. One WRN is logged. Development and mock builds on macOS
-  therefore never charge in Timer mode.
+  therefore never charge in Timer or Smart mode, unless `mock sync` is used (§13.3).
 - **No boot_id** (unreadable or malformed): WRN at start-up. Trust is still tracked in memory, but no record
   is read or written, so it does not survive a daemon restart.
 - **Persistence and SD-card wear.** While synced the record changes on every tick, but it is written only:
@@ -607,8 +617,9 @@ This is good practice, mirroring the intent of reg 11 of the Smart Charge Points
 requirement for EV-Zero, and it does not make the charger compliant. The aim is that many households whose timers
 start on round times do not all switch on at the same moment.
 
-- **When it applies.** When `desired` goes 0 → 1 **because of a timer** in Timer mode. That covers a window
-  opening and switching to Timer mode while inside a window, both with a trusted clock (§8.1.1).
+- **When it applies.** When `desired` goes 0 → 1 **because of a timer** in Timer mode or in Smart mode's fallback
+  (§8.9.2). That covers a window opening, switching to Timer mode while inside a window, or Smart mode entering
+  its fallback inside one, both with a trusted clock (§8.1.1).
 - **The delay.** Draw a uniform random value in [0, 600] s, fresh for each such start. Use `math/rand/v2`
   seeded from `crypto/rand`; an injected source is used in tests. `applied` stays 0 until the delay has
   elapsed, and the 15 s hold-offs still apply on top.
@@ -618,6 +629,8 @@ start on round times do not all switch on at the same moment.
   - **Stops.** A window ending, Off, faults and shutdown are never delayed.
   - **Resuming within the same window**, e.g. after comms loss or a restart. The delay is drawn once per window
     start and is not persisted, so a restart inside a window draws a fresh delay.
+  - **Dispatch starts** in Smart mode (§8.9.2): the supplier schedules the start.
+  - **Boost** (§8.9.3), which also cancels a pending delay.
 - **Cancelling.** If the window ends or the mode changes during the delay, the delay is cancelled and nothing
   starts. It is also cancelled if the clock stops being trusted.
 - **Control.** The **Randomised Start Delay** switch (§9.6) turns it on or off. It is persisted as
@@ -670,7 +683,7 @@ A plain-text `key=value` file, one key per line:
 
 ```
 version=1
-mode=Off|On|Timer
+mode=Off|On|Timer|Smart
 t1_enabled=0|1
 t1_start=<0..1439>
 t1_end=<0..1439>
@@ -680,6 +693,8 @@ t2_end=<0..1439>
 voltage_correction=%.2f        (50..150)
 energy_total_kwh=%.6f          (0..1e9)
 random_start_delay=0|1         (default 1 when absent)
+dispatch=<start>/<end>         (one line per held window, none when the list is empty; times as
+                                2026-12-02T23:30:00Z; §8.9.1)
 clock_sync_boot_id=<uuid>      (optional, §8.1.1; lower-case UUID as in /proc/sys/kernel/random/boot_id)
 clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole seconds, floored)
 ```
@@ -689,12 +704,16 @@ clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole s
   The record is used only if both keys are present and valid. An invalid value logs the usual warning; a lone
   key logs "incomplete clock sync record (ignored)". Flooring to seconds can only make the record look older.
   `version` stays `1`: the keys are additive, and earlier EV-Zero versions ignore them as unknown keys.
+- **Dispatch list.** One `dispatch` line per held window (§8.9.1), written only when the list is not
+  empty. If any line is invalid, or there are more than 16, the whole list is ignored with one warning. A
+  file without the key, such as one from an earlier EV-Zero, loads with an empty list and no warning. An
+  earlier EV-Zero ignores the key, and reads `mode=Smart` as invalid: it starts in Off with a warning.
 
 - Unknown keys are ignored.
 - An invalid value keeps the default and logs a warning.
 - A missing file is silent.
 - **Power-loss safety:** a persisted `On` loads as `Off`, with WRN "power-loss safety: downgraded persisted mode
-  On -> Off on startup". `Timer` persists.
+  On -> Off on startup". `Timer` and `Smart` persist.
 - **Atomic save:** write `<path>.tmp.<pid>` with mode 0600, fsync it, rename it over the old file, then fsync the
   directory. Save immediately on any config change.
 - **Background writes.** While the Runner is running, saves are handed to a single writer goroutine, so neither a
@@ -801,7 +820,7 @@ reboot.
 - **Once shutdown has begun, the timeout never runs**, so a clean but slow reboot cannot resume charging.
 
 **After the reboot**, nothing is special:
-- the boot_id changes, so the clock is untrusted until NTP syncs (§8.1.1). In Timer mode there is no charge for
+- the boot_id changes, so the clock is untrusted until NTP syncs (§8.1.1). In Timer or Smart mode there is no charge for
   the first 5 min of uptime, then it fails open if NTP is still missing;
 - a timer start inside a window draws a new randomised delay;
 - **a persisted mode On loads as Off** (§8.6), so a reboot during a charge in mode On does not resume it. Set On
@@ -815,6 +834,65 @@ happens while charging or in mode On.
 There is deliberately no "restart service only" button. A full reboot covers what it would. Repeated presses
 could hit the start limit (§12.1) and leave the charger without a daemon. The RS-485 case is already covered by
 "Reset RS485 Bridge".
+
+### 8.9 Smart mode and Boost
+
+Smart mode supplies power inside **dispatch windows**: charging slots planned by the energy supplier, which
+Home Assistant passes on (§9.6.2). The charger never fetches them itself.
+
+#### 8.9.1 Dispatch list
+
+- A window is `{start, end}` in Unix seconds UTC with `end > start`, at most 24 h long. The list holds at
+  most **16** windows, sorted by start, then end. Windows may overlap and are not merged.
+- A list arrives through the `set_dispatches` action (§9.6.2) or the control socket (§10). A valid list
+  replaces the held one in one step, between ticks; an empty list clears it. An invalid list is rejected
+  whole, logged at WRN, and the held list is kept.
+- **One-shot.** On every tick with a trusted clock (§8.1.1), windows with `end ≤ now` are dropped. A
+  received list is pruned the same way before it replaces the held one.
+- **Saved only on change.** The state file (§8.6) is written when a received list, after pruning, differs
+  from the held one. Pruning alone does not write: the file may hold ended windows, which are dropped
+  again after a restart. While the clock is not trusted nothing is pruned and the list is not used.
+- The list decides charging **only in Smart mode**.
+- **Dispatches Last Received** is the time a valid list last arrived, changed or not. It is not saved.
+
+#### 8.9.2 Desired state
+
+| Clock | Held list after pruning | `desired` |
+|---|---|---|
+| not trusted | any | `fail_open` (§8.1.1): 0 during the 5 min boot grace, then 1 |
+| trusted | empty | **Fallback:** `T1 active \|\| T2 active`, exactly as Timer mode |
+| trusted | not empty | 1 iff some window has `start ≤ now < end` |
+
+- In fallback, and with an untrusted clock, Smart mode is Timer mode: the same code decides `desired` and
+  the randomised start delay (§8.2.1). A start because a dispatch window opens is never delayed and cancels
+  a pending delay.
+- Entering or leaving fallback takes effect on the next tick. If power is applied and `desired` stays 1,
+  there is no gap and no delay.
+- The Timer hold-off (§8.1) applies in Smart mode to every change of `applied` that is not an immediate
+  override.
+- Each change between "following the list" and "fallback" logs one INF line.
+
+#### 8.9.3 Boost
+
+**Boost** supplies power now, on top of Timer or Smart: while it is on, `desired` is 1.
+
+- **Switching on** is accepted in Timer and Smart, with or without a vehicle, whatever the clock state. In
+  Off and On it is refused and the switch reads off. Switching on while on changes nothing.
+- **No start delay.** Boost draws no randomised delay and cancels a pending one. The 15 s hold-offs and the
+  immediate overrides to 0 apply as always.
+- **Boost ends** when:
+  1. it is switched off;
+  2. `vehicle_connected` falls from 1 to 0 while Boost is on;
+  3. the vehicle has taken power during this Boost and then takes none for **5 minutes**. It takes power
+     on a tick when `charging_active` and, if the record has phase currents, the current is at least
+     1.0 A. The 5 minutes count only ticks where power is applied and the board answers; any other tick
+     restarts them;
+  4. **12 hours** have passed since the first tick after it was switched on;
+  5. the mode changes;
+  6. the daemon stops. Boost is never saved, so it does not resume after a restart or a power cut.
+- When Boost ends, the mode's rules apply from the next tick, subject to the hold-off. Inside a dispatch
+  or timer window power continues with no gap.
+- Each start and end logs one INF line naming the reason.
 
 ---
 
@@ -884,12 +962,14 @@ hand-maintained ID table.
 | C→S | 5 | DisconnectRequest | Reply 6, then close |
 | C→S / S→C | 7 / 8 | Ping | Answer 7 with 8. Send 7 on keepalive (§9.2). Any 8 counts as traffic. |
 | C→S | 9 | DeviceInfoRequest | Reply 10 (§9.7) |
-| C→S | 11 | ListEntitiesRequest | Send 12/16/17/18/49/52/61/103 per §9.6, then 19 |
+| C→S | 11 | ListEntitiesRequest | Send 12/16/17/18/49/52/61/103 per §9.6, then 41 (§9.6.2), then 19 |
 | C→S | 20 | SubscribeStatesRequest | Full snapshot, then on-change pushes (§9.5) |
 | C→S | 28 | SubscribeLogsRequest | Forward log lines at or below the requested level as 29 `{1: level, 3: message}` (there is no field 2), to that session only. On subscribe, first replay the **missed-line buffer** (§11.1), then stream live. |
-| C→S | 33 | SwitchCommandRequest | Timer enable switches |
+| C→S | 33 | SwitchCommandRequest | Timer enable switches, Randomised Start Delay, Boost (§8.9.3) |
+| S→C | 41 | ListEntitiesServicesResponse | Sent once in ListEntities, after the entities: the set_dispatches action (§9.6.2) |
+| C→S | 42 | ExecuteServiceRequest | The set_dispatches action (§9.6.2). No reply. An unknown key is ignored with a DBG log. |
 | C→S | 51 | NumberCommandRequest | Voltage correction: must be finite and within 50..150, else ignored |
-| C→S | 54 | SelectCommandRequest | Exactly `Off`/`On`/`Timer`, else ignored |
+| C→S | 54 | SelectCommandRequest | Exactly `Off`/`On`/`Timer`/`Smart`, else ignored |
 | C→S | 62 | ButtonCommandRequest | 0x1040: bridge reset, debounced to 5 s. 0x1060: reboot (§8.8). No reply; buttons have no state. |
 | C→S | 105 | TimeCommandRequest | hour < 24, minute < 60; seconds stored as 0 |
 | C→S | other | including 34, 36, 38; **never implement 124/125** | DBG "ignoring unknown ESPHome msg type %d", no reply |
@@ -916,53 +996,61 @@ hand-maintained ID table.
   - watchdog_* and hardware_max_current when it is shorter than 66;
   - charging_current and charging_power when it is shorter than 76.
 - **Never missing:** the energy totals, rs485_errors, controller_connected, clock_synced,
-  start_delay_remaining, status and the config entities.
+  start_delay_remaining, status and the config entities, boost and dispatch_windows.
+- **Missing when there is nothing to show:** next_dispatch_start and next_dispatch_end with no window held;
+  dispatches_last_received until a list arrives after a start.
 
 ### 9.6 Entities
 
 The object_id is `snake_case(name)` and is always sent. No `unique_id` is sent, so HA derives
 `<mac>/0/<platform>/<name>`. With friendly name `EO Mini Pro 2`, entity ids become
 `<domain>.eo_mini_pro_2_<object_id>`, prefixed by the area if one is set. In the EC column, 1 is config and 2
-is diagnostic.
+is diagnostic. `yes` in the Dis column means the entity is sent with `disabled_by_default`: Home
+Assistant adds it disabled.
 
-| Key | Platform | Name | object_id | Icon | Unit | device_class | state_class | Dec | EC | Notes |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 0x1001 | select | Charge Mode | charge_mode | mdi:ev-station | | | | | | Options `Off`, `On`, `Timer` |
-| 0x1010 | switch | Timer 1 Enabled | timer_1_enabled | mdi:clock-outline | | | | | 1 | |
-| 0x1011 | time | Timer 1 Start | timer_1_start | mdi:clock-start | | | | | 1 | |
-| 0x1012 | time | Timer 1 End | timer_1_end | mdi:clock-end | | | | | 1 | |
-| 0x1020 | switch | Timer 2 Enabled | timer_2_enabled | mdi:clock-outline | | | | | 1 | |
-| 0x1021 | time | Timer 2 Start | timer_2_start | mdi:clock-start | | | | | 1 | |
-| 0x1022 | time | Timer 2 End | timer_2_end | mdi:clock-end | | | | | 1 | |
-| 0x1030 | number | Mains Voltage Correction | mains_voltage_correction | mdi:sine-wave | % | | | | 1 | min 50, max 150, step 0.1, mode BOX |
-| 0x1040 | button | Reset RS485 Bridge | reset_rs485_bridge | mdi:restart | | restart | | | 2 | |
-| 0x2001 | text_sensor | Charger State | charger_state | mdi:ev-plug-type2 | | | | | | §7.5 names |
-| 0x2002 | sensor | Charging Current | charging_current | | A | current | measurement | 1 | | |
-| 0x2003 | sensor | Mains Voltage | mains_voltage | | V | voltage | measurement | 1 | | |
-| 0x2004 | sensor | Charging Power | charging_power | | kW | power | measurement | 2 | | Power (§8.5) in kW |
-| 0x2005 | sensor | Mains Frequency | mains_frequency | | Hz | frequency | measurement | 0 | | |
-| 0x2006 | sensor | Session Energy | session_energy | | kWh | energy | total | 3 | | |
-| 0x2007 | sensor | Total Energy | total_energy | | kWh | energy | total_increasing | 3 | | For the Energy dashboard |
-| 0x3001 | binary_sensor | Cable Connected | cable_connected | | | plug | | | | |
-| 0x3002 | binary_sensor | Vehicle Connected | vehicle_connected | mdi:car-electric | | connectivity | | | | |
-| 0x3003 | binary_sensor | Charging Active | charging_active | | | battery_charging | | | | |
-| 0x3004 | binary_sensor | Mains Fault | mains_fault | | | problem | | | | |
-| 0x3005 | binary_sensor | Controller Connected | controller_connected | | | connectivity | | | 2 | |
-| 0x3006 | binary_sensor | Clock Synced | clock_synced | mdi:clock-check | | connectivity | | | 2 | Clock **trusted** (§8.1.1) |
-| 0x4001 | sensor | CPU Temperature | cpu_temperature | | °C | temperature | measurement | 1 | 2 | |
-| 0x4002 | sensor | WiFi Signal | wifi_signal | | dBm | signal_strength | measurement | 0 | 2 | |
-| 0x4003 | sensor | RS485 Errors | rs485_errors | mdi:alert-circle-outline | | | total_increasing | 0 | 2 | |
-| 0x4004 | text_sensor | EO Firmware Version | eo_firmware_version | mdi:chip | | | | | 2 | `0x%02X` |
-| 0x4005 | sensor | Pilot Current Limit | pilot_current_limit | mdi:current-ac | A | current | measurement | 1 | 2 | `hub_duty_limit × 0.06` |
-| 0x4006 | sensor | Watchdog Timeout | watchdog_timeout | mdi:timer-sand | | | | 0 | 2 | Raw |
-| 0x4007 | sensor | Watchdog Current | watchdog_current | mdi:shield-alert | | | | 0 | 2 | Raw |
-| 0x4008 | sensor | Hardware Max Current | hardware_max_current | mdi:current-ac | A | current | | 1 | 2 | `max_current_raw × 0.06` |
-| 0x1050 | switch | Randomised Start Delay | randomised_start_delay | mdi:shuffle-variant | | | | | 1 | §8.2.1, default on |
-| 0x4009 | sensor | Start Delay Remaining | start_delay_remaining | mdi:timer-outline | s | duration | measurement | 0 | 2 | 0 when no delay is pending |
-| 0x1060 | button | Restart | restart | mdi:restart | | restart | | | 1 | Reboots the Pi (§8.8), as ESPHome's restart button |
-| 0x2008 | text_sensor | Status | status | mdi:ev-station | | | | | | §9.6.1 |
+| Key | Platform | Name | object_id | Icon | Unit | device_class | state_class | Dec | EC | Dis | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0x1001 | select | Charge Mode | charge_mode | mdi:ev-station | | | | | | | Options `Off`, `On`, `Timer`, `Smart` |
+| 0x1010 | switch | Timer 1 Enabled | timer_1_enabled | mdi:clock-outline | | | | | 1 | | |
+| 0x1011 | time | Timer 1 Start | timer_1_start | mdi:clock-start | | | | | 1 | | |
+| 0x1012 | time | Timer 1 End | timer_1_end | mdi:clock-end | | | | | 1 | | |
+| 0x1020 | switch | Timer 2 Enabled | timer_2_enabled | mdi:clock-outline | | | | | 1 | | |
+| 0x1021 | time | Timer 2 Start | timer_2_start | mdi:clock-start | | | | | 1 | | |
+| 0x1022 | time | Timer 2 End | timer_2_end | mdi:clock-end | | | | | 1 | | |
+| 0x1030 | number | Mains Voltage Correction | mains_voltage_correction | mdi:sine-wave | % | | | | 1 | | min 50, max 150, step 0.1, mode BOX |
+| 0x1040 | button | Reset RS485 Bridge | reset_rs485_bridge | mdi:restart | | restart | | | 2 | | |
+| 0x2001 | text_sensor | Charger State | charger_state | mdi:ev-plug-type2 | | | | | | | §7.5 names |
+| 0x2002 | sensor | Charging Current | charging_current | | A | current | measurement | 1 | | | |
+| 0x2003 | sensor | Mains Voltage | mains_voltage | | V | voltage | measurement | 1 | | | |
+| 0x2004 | sensor | Charging Power | charging_power | | kW | power | measurement | 2 | | | Power (§8.5) in kW |
+| 0x2005 | sensor | Mains Frequency | mains_frequency | | Hz | frequency | measurement | 0 | | | |
+| 0x2006 | sensor | Session Energy | session_energy | | kWh | energy | total | 3 | | | |
+| 0x2007 | sensor | Total Energy | total_energy | | kWh | energy | total_increasing | 3 | | | For the Energy dashboard |
+| 0x3001 | binary_sensor | Cable Connected | cable_connected | | | plug | | | | | |
+| 0x3002 | binary_sensor | Vehicle Connected | vehicle_connected | mdi:car-electric | | connectivity | | | | | |
+| 0x3003 | binary_sensor | Charging Active | charging_active | | | battery_charging | | | | | |
+| 0x3004 | binary_sensor | Mains Fault | mains_fault | | | problem | | | | | |
+| 0x3005 | binary_sensor | Controller Connected | controller_connected | | | connectivity | | | 2 | | |
+| 0x3006 | binary_sensor | Clock Synced | clock_synced | mdi:clock-check | | connectivity | | | 2 | | Clock **trusted** (§8.1.1) |
+| 0x4001 | sensor | CPU Temperature | cpu_temperature | | °C | temperature | measurement | 1 | 2 | | |
+| 0x4002 | sensor | WiFi Signal | wifi_signal | | dBm | signal_strength | measurement | 0 | 2 | | |
+| 0x4003 | sensor | RS485 Errors | rs485_errors | mdi:alert-circle-outline | | | total_increasing | 0 | 2 | | |
+| 0x4004 | text_sensor | EO Firmware Version | eo_firmware_version | mdi:chip | | | | | 2 | | `0x%02X` |
+| 0x4005 | sensor | Pilot Current Limit | pilot_current_limit | mdi:current-ac | A | current | measurement | 1 | 2 | | `hub_duty_limit × 0.06` |
+| 0x4006 | sensor | Watchdog Timeout | watchdog_timeout | mdi:timer-sand | | | | 0 | 2 | | Raw |
+| 0x4007 | sensor | Watchdog Current | watchdog_current | mdi:shield-alert | | | | 0 | 2 | | Raw |
+| 0x4008 | sensor | Hardware Max Current | hardware_max_current | mdi:current-ac | A | current | | 1 | 2 | | `max_current_raw × 0.06` |
+| 0x1050 | switch | Randomised Start Delay | randomised_start_delay | mdi:shuffle-variant | | | | | 1 | | §8.2.1, default on |
+| 0x4009 | sensor | Start Delay Remaining | start_delay_remaining | mdi:timer-outline | s | duration | measurement | 0 | 2 | | 0 when no delay is pending |
+| 0x1060 | button | Restart | restart | mdi:restart | | restart | | | 1 | | Reboots the Pi (§8.8), as ESPHome's restart button |
+| 0x2008 | text_sensor | Status | status | mdi:ev-station | | | | | | | §9.6.1 |
+| 0x1070 | switch | Boost | boost | mdi:rocket-launch | | | | | | | §8.9.3. Refused in Off and On, where it reads off |
+| 0x2010 | text_sensor | Next Dispatch Start | next_dispatch_start | | | timestamp | | | | yes | Start of the earliest window held, `2026-12-02T23:30:00Z`; missing if none |
+| 0x2011 | text_sensor | Next Dispatch End | next_dispatch_end | | | timestamp | | | | yes | End of that window |
+| 0x2012 | sensor | Dispatch Windows | dispatch_windows | mdi:calendar-clock | | | measurement | 0 | | yes | Windows held, 0–16 |
+| 0x2013 | text_sensor | Dispatches Last Received | dispatches_last_received | | | timestamp | | | 2 | yes | When a valid list last arrived (§8.9.1); missing after a restart |
 
-That is 34 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
+That is 39 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
 
 #### 9.6.1 Status
 
@@ -973,10 +1061,14 @@ each time a state is pushed, and the first row that applies wins:
 |---|---|
 | controller_connected is 0 | `Controller not answering` |
 | mains_fault | `Mains fault` |
+| charging_active, Boost on | `Charging · Boost` |
+| charging_active, Smart fallback, desired | `Charging · no plan, on timer` |
 | charging_active | `Charging` |
 | vehicle_connected, mode Off | `Plugged in · charging off` |
 | vehicle_connected, randomised start delay pending | `Plugged in · starts within N min` (rounded up, at least 1) |
-| vehicle_connected, Timer, not desired, clock not trusted | `Plugged in · waiting for clock` (the boot grace, §8.1.1) |
+| vehicle_connected, Timer or Smart, not desired, clock not trusted | `Plugged in · waiting for clock` (the boot grace, §8.1.1) |
+| vehicle_connected, Smart, not desired, a window held | `Plugged in · next dispatch HH:MM`: the local time of the earliest window's start |
+| vehicle_connected, Smart fallback, not desired | `Plugged in · no plan · charges from HH:MM`, chosen as for Timer; `Plugged in · no plan · no timers on` if none |
 | vehicle_connected, Timer, not desired | `Plugged in · charges from HH:MM`: the enabled timer that starts soonest from now, across midnight, skipping start == end; `Plugged in · no timers on` if none |
 | vehicle_connected, charger_state 13–14 | `Plugged in · charge complete` |
 | vehicle_connected, current applied | `Plugged in · waiting for car` |
@@ -986,6 +1078,33 @@ each time a state is pushed, and the first row that applies wins:
 
 Status is never missing, so it can say the board is lost. The current, power and energy are left to their own
 sensors, so Status only changes when the situation does (or each minute of a start delay).
+
+#### 9.6.2 Actions
+
+EV-Zero offers one ESPHome user-defined action. It is listed in ListEntities (message 41) after the
+entities and before ListEntitiesDone, and called with ExecuteServiceRequest (42). API 1.10 has no reply to
+an action call.
+
+| Key | Name | Arguments (in order) | Home Assistant action |
+|---|---|---|---|
+| 0x5001 | `set_dispatches` | `starts`: STRING_ARRAY; `ends`: STRING_ARRAY | `esphome.ev_zero_set_dispatches` |
+
+`starts[i]` and `ends[i]` are the start and end of window i, as RFC 3339 timestamps with a UTC offset
+(`2026-12-02T23:30:00+00:00` or `…Z`; fractional seconds are accepted and dropped). Two empty arrays clear
+the list. A call is checked in this order and rejected whole at the first failure:
+
+1. the key is 0x5001 (otherwise: DBG "ignoring ESPHome action with unknown key 0x%X", nothing else);
+2. there are exactly two arguments, and neither carries a value of another type (a bool, a number, a
+   single string or another kind of array);
+3. `starts` and `ends` have the same length;
+4. at most 16 windows, counted as received;
+5. every timestamp is at most 40 bytes, parses, and is not after `9999-12-31T23:59:59Z`;
+6. every end is after its start;
+7. no window is longer than 24 h.
+
+A rejected call logs WRN "dispatch list rejected: <reason> (the list held is kept)" and changes nothing.
+The reason names the rule and the window number, never the text received. An accepted call is handled as
+in §8.9.1.
 
 ### 9.7 DeviceInfoResponse
 
@@ -1055,13 +1174,20 @@ With the `mac=` record present, HA auto-discovers the device and follows IP chan
 | Request | Reply |
 |---|---|
 | `status` | Report (below) |
-| `off` / `on` / `timer` | `OK mode=Off` / `OK mode=On` / `OK mode=Timer` |
+| `off` / `on` / `timer` / `smart` | `OK mode=Off` / `OK mode=On` / `OK mode=Timer` / `OK mode=Smart` |
 | `reset` | `OK bridge reset` or `ERR bridge reset failed` |
 | `t1\|t2 on\|off` | `OK timer updated` |
 | `t1\|t2 on HH:MM HH:MM` | Sets the window and enables: `OK timer updated`. A bad time gives `ERR invalid HH:MM`. |
 | Other `t1`/`t2` forms | `ERR usage: t1\|t2 on\|off [HH:MM HH:MM]` |
 | `delay on\|off` | `OK start delay on` / `OK start delay off` |
+| `boost on\|off` | `OK boost on` / `OK boost off`. In Off or On, `boost on` gives `ERR invalid command: Boost needs mode Timer or Smart`. |
+| `dispatch clear` | `OK dispatches cleared` |
+| `dispatch START/END [START/END …]` | Replaces the list (§8.9.1): `OK dispatches set (N held)`, N being the windows held afterwards. `START` and `END` are RFC 3339 with an offset. An invalid list gives `ERR invalid dispatch list: <reason>` with the reasons of §9.6.2 and logs the same WRN. A request line may be at most 254 bytes, which holds 5 windows in the `…Z` form; a `dispatch` line that fills the 255-byte buffer gives `ERR dispatch request too long (at most 254 bytes: 5 windows)` and changes nothing. |
+| Other `boost` forms | `ERR usage: boost on\|off` |
+| Other `dispatch` forms, including a pair that does not parse | `ERR usage: dispatch clear \| dispatch START/END [START/END ...]` |
 | `mock plug\|unplug\|charge\|full\|fault\|clear\|offline\|online` | **Only with `--mock`**: drives the simulated board |
+| `mock sync\|unsync\|clock=<RFC 3339>\|clock=real` | **Only with `--mock`**: drives the simulated clock (§13.3) |
+| Other `mock` forms | `ERR usage: mock plug\|unplug\|charge\|full\|fault\|clear\|offline\|online\|sync\|unsync\|clock=<time>\|clock=real` |
 | Anything else | `ERR unknown command (try: status, off, on, timer, reset, t1, t2)` |
 
 There is deliberately no reboot command: only the authenticated ESPHome API can reboot (§8.8).
@@ -1095,12 +1221,19 @@ cpu_temp:           23.4 C
 wifi_rssi:          -70 dBm
 start_delay:        on (none pending)
 api_sessions:       1
+boost:              off
+smart_plan:         -
+dispatches:         0
+list_received:      -
 ```
 
 - `clock_synced` reports clock **trust** (§8.1.1), not the raw adjtimex state.
 - `clock_last_sync` is the time since the last sync observed on this boot, by `CLOCK_BOOTTIME`. It is shown
   coarsely (`45 s`, `12 min`, `3 h 05 min`, `6 d 23 h`) followed by `ago`, or as `none this boot`. While NTP
   is healthy it reads `0 s ago`.
+- The lines after `api_sessions` are Smart mode's (§8.9): `boost` (`on` or `off`), `smart_plan` (`-`
+  outside Smart mode; otherwise `waiting for clock`, `timer fallback` or `dispatch list`), the number of
+  windows held, when a valid list last arrived, and one `dispatch_N` line per window as `START/END`.
 
 ---
 
@@ -1369,8 +1502,8 @@ covers:
    Raspberry Pi OS Trixie, disarmed on Bookworm). `dtparam=watchdog=on` (when present on Bookworm) may stay:
    the hardware watchdog is armed only while something opens it.
 6. **Optional `--ntp SERVER`:** write `/etc/systemd/timesyncd.conf.d/99-ev-zero.conf` with `NTP=SERVER`, for
-   chargers firewalled from the internet (see `docs/install.md` §4). Timer mode follows its windows only with a
-   trusted clock, which needs an NTP sync on each boot (§8.1.1).
+   chargers firewalled from the internet (see `docs/install.md` §4). Timer mode follows its windows, and Smart mode its
+   dispatch list, only with a trusted clock, which needs an NTP sync on each boot (§8.1.1).
 7. **Optional `--persistent-logs`:** write `/etc/systemd/journald.conf.d/90-ev-zero-logs.conf` with
    `Storage=persistent`, `SystemMaxUse=32M` and `SystemMaxFileSize=4M`, then restart journald.
    - Logs then survive reboots and power cuts, capped at 32 MB, with the oldest deleted automatically.
@@ -1397,6 +1530,7 @@ It is idempotent and runs with `set -euo pipefail`.
    the image builder, the key saved as `out/<image>.noise.key`). If it is not discovered, add it manually under
    ESPHome with the charger's IP address and port 6053.
 2. Use the entities in dashboards, automations and the Energy dashboard, e.g. `sensor.eo_mini_pro_2_total_energy`.
+   Smart mode's set-up, with its automations, is in `docs/smart-mode.md`; the entities it adds are disabled by default (§9.6, Dis column).
 
 ### 12.5 Wi-Fi watchdog and reboot policy
 
@@ -1453,7 +1587,7 @@ defaults one check every 2 min plus the run time):
   first (`mmcN:xxxx:2`, then `:1`), wait 2 s, bind them again lowest first, wait up to 20 s for wlan0, turn
   power saving off, set `autoconnect yes` and reconnect. It **always runs when due**: even while `iw` reports
   wlan0 associated (a wedged chip can stay associated while frames stop flowing), while a reboot is inhibited
-  (charging, mode On, trusted Timer), and with `WATCHDOG_ALLOW_REBOOT=no`. At most
+  (charging, mode On, Boost, trusted Timer or Smart), and with `WATCHDOG_ALLOW_REBOOT=no`. At most
   `WATCHDOG_DRIVER_RESET_MAX=3` resets per outage. Each function is validated before it is touched:
   `device/subsystem` must be `bus/sdio`, `device/driver` must be `drivers/brcmfmac`, and the name must match
   `^mmc[0-9]+:[0-9a-f]{4}:[0-9]$`, so the MMC host controller is never unbound. Without a brcmfmac SDIO chip (a
@@ -1468,8 +1602,8 @@ defaults one check every 2 min plus the run time):
      access point (`wifi_associated`: `iw dev wlan0 link` shows `Connected to <bssid>` and `signal: <n> dBm`,
      sampled up to 4 times, 2 s apart). If either holds, the radio works and the fault is upstream (router or
      ISP), so a reboot cannot fix it. This guard only gates the reboot; it never skips level 2.5;
-  5. `ev-zero status` reports none of: `applied_charging: yes`; `mode: On`; `mode: Timer` with
-     `clock_synced: yes` and `charger_state` 9–16 or 18 (vehicle connected). `charger_state: -` means the board
+  5. `ev-zero status` reports none of: `applied_charging: yes`; `mode: On`; `boost: on`; `mode: Timer` or
+     `mode: Smart` with `clock_synced: yes` and `charger_state` 9–16 or 18 (vehicle connected). `charger_state: -` means the board
      is not connected and the vehicle is unknown, so it gives no vehicle inhibitor. If `ev-zero status` times
      out (5 s), or succeeds but `mode` can't be parsed, the reboot is inhibited. If it fails while
      `ev-zero.service` is `active`, `activating`, `deactivating`, `reloading` or `refreshing` (a restart window),
@@ -1478,10 +1612,12 @@ defaults one check every 2 min plus the run time):
 
   Otherwise the reason is logged ("no reboot: …") and levels 1, 2 and 2.5 continue on their schedule.
 
-The status lines are matched with anchored patterns (`^mode:[[:space:]]+(Off|On|Timer)$`,
+The status lines are matched with anchored patterns (`^mode:[[:space:]]+(Off|On|Timer|Smart)$`,
 `^applied_charging:[[:space:]]+(yes|no)$`, `^clock_synced:[[:space:]]+(yes|no)$`,
-`^api_sessions:[[:space:]]+([0-9]{1,6})$`, `^charger_state:[[:space:]]+([0-9]{1,3})[[:space:]]`), and
-`internal/ctrl/status_test.go` pins them against the real status output.
+`^api_sessions:[[:space:]]+([0-9]{1,6})$`, `^charger_state:[[:space:]]+([0-9]{1,3})[[:space:]]`,
+`^boost:[[:space:]]+(on|off)$`), and
+`internal/ctrl/status_test.go` pins them against the real status output. A status without a `boost` line
+reads as off.
 
 **The radio and the driver are never left off.**
 - Every run takes `/run/ev-zero-wifi-watchdog/lock` (`flock -n`); a second run exits at once.
@@ -1510,7 +1646,7 @@ during the current outage. `--no-wifi-watchdog` and `--uninstall` remove the dir
 
 **Why not reboot more readily.** A reboot stops the charge (§8.7), turns a persisted mode On into Off (§8.6),
 and discards clock trust (§8.1.1). During an outage NTP is usually unreachable too, so the rebooted Pi stays
-untrusted and Timer mode fails open after 5 min, while a Pi left running stays trusted for up to 7 days. The
+untrusted and Timer and Smart mode fail open after 5 min, while a Pi left running stays trusted for up to 7 days. The
 driver reset recovers the known brcmfmac wedge without any of that, so it comes first. There is deliberately no
 clock- or NTP-triggered reboot.
 
@@ -1556,18 +1692,18 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 | Package | Must cover |
 |---|---|
 | eoproto | Checksums. Every frame in `mcu-frames.json`, including the discover reply. Lowercase-hex rejection, garbage resync, records of length below 66, 66 and 76, non-hex fields, unknown states, amps↔duty for 0..40 A. |
-| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. |
+| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. Smart mode (§8.9): window truth table, fallback equal to Timer tick for tick, no delay on dispatch starts, hold-off, untrusted clock, one-shot windows, list saved only on change, list ignored outside Smart. Boost: each end condition, refusal in Off and On, not saved. |
 | state | Round-trip. Loading `state-file-example.txt`. Invalid fields, truncation, CRLF. Clock record: absent, valid, partial, invalid, floored to seconds, not written without a valid record. |
 | state (identity, §8.6.1) | Format and parse round-trip; CRLF, blank lines and unknown keys ignored; another `version` read with a warning; invalid, multicast and all-zero `wlan_mac` dropped with a warning; atomic 0600 save; a missing file is silent. |
 | sysinfo (MAC) | wlan0's permanent address from `ETHTOOL_GPERMADDR`, else sysfs with `addr_assign_type` 0; a current, randomised address is not reported as permanent; missing interfaces. |
 | cmd/ev-zero (MAC, §9.7) | Resolution order permanent → saved → current → eth0 → none; only a permanent address is saved; a changed permanent address logs the WRN and is saved; with no MAC, port 6053 accepts and closes connections until one is found, then serves; the address in use never changes mid-run; `--mock` leaves the identity file alone. |
 | esphome/noise | Deterministic vector byte for byte (injected RNG). Interop with a flynn/noise initiator. Reject bytes. |
 | esphome/server | Each message type. Unknown-field tolerance. Oversize frames. Session and handshake limits. Backoff. Keepalive ping and close, using a fake clock. Log forwarding: level filtering, missed-line buffer (fills only while no subscriber is connected; replay order; timestamp prefix; drop summary; no duplicates across reconnects; byte and line caps). |
-| esphome/entities | 34 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. |
+| esphome/entities | 39 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. The Dis column. The set_dispatches action: listing, decoding, every invalid form of §9.6.2. |
 | esphome/server (reboot) | A Restart press from a Noise client reaches the controller as Reboot naming the client IP, and pushes nothing |
 | controller (reboot, §8.8) | With an injected Rebooter, never a real one: strict order (duty-0 tick sent and logged, then save, then request); repeat presses ignored while pending; request error lifts the hold; 60 s timeout withdraws the request and lifts the hold; never after shutdown has begun; uptime guard; no Rebooter; board offline. The hold forces 0 at once and keeps a pending start delay. |
 | reboot | Request creates a 0600 file, accepts an existing one, does not follow a symlink; Cancel tolerates a missing file |
-| ctrl | Every request and reply in `ctrl-socket-transcript.txt`. CLI exit codes. `reboot` is an unknown command. |
+| ctrl | Every request and reply in `ctrl-socket-transcript.txt`. CLI exit codes. `reboot` is an unknown command. Smart, Boost and dispatch requests; `status` prints the list. |
 
 ### 13.2 Fuzzing (`make fuzz`, run in CI for a short time)
 
@@ -1575,6 +1711,7 @@ Fuzz targets:
 - `FuzzReply`: eoproto reply validation and record parsing;
 - `FuzzFrame`: ESPHome frame and Noise layer, before and after the handshake;
 - `FuzzMessage`: dispatch of decrypted protobuf;
+- `FuzzDecodeAction`: the set_dispatches arguments (§9.6.2);
 - `FuzzStateFile`;
 - `FuzzIdentityFile`: the identity file parser (§8.6.1);
 - `FuzzCtrlLine`.
@@ -1585,7 +1722,7 @@ None of them may panic, and none may allocate without bound.
 
 The tests start the daemon in-process with the mock backend on `127.0.0.1:0`. A Go test client (a flynn/noise
 initiator) runs:
-- handshake, Hello, DeviceInfo, ListEntities (all 34 checked), subscribe;
+- handshake, Hello, DeviceInfo, ListEntities (all 39 and the action checked), subscribe;
 - every command, asserting the state pushes and the persisted state;
 - the plaintext probe, a wrong key, an oversize frame, a 4th session;
 - log streaming: subscribe, receive live lines; disconnect, trigger events, reconnect, receive them replayed once;
@@ -1594,10 +1731,16 @@ initiator) runs:
   - plug, then charge, with energy accruing;
   - fault, giving an immediate 0;
   - offline, giving loss after 2 ticks and a reset after 5;
-  - SIGTERM while charging, giving a final duty-0 poll.
+  - SIGTERM while charging, giving a final duty-0 poll;
+- the mock clock: `mock sync` and `mock unsync` set what the simulated adjtimex reports; `mock
+  clock=<RFC 3339>` moves the wall clock (intervals are unaffected) and `mock clock=real` moves it back;
+  `daemon --mock --mock-fresh-boot` starts unsynced with a new boot id and uptime 0, so the boot grace and
+  fail-open of §8.1.1 can be exercised. Without these the mock uses the host's clock unchanged. With them:
+  Smart mode following a window, falling back to the timers when it ends, and Boost.
 
 `make interop` runs the same flow with the **independent** Python client in `tools/esphome_client.py`. It shares
-no code with EV-Zero. It never presses a button, because it may be pointed
+no code with EV-Zero. It also checks the action's listing, sends a dispatch list, an invalid one and an empty one,
+and switches Boost. It never presses a button, because it may be pointed
 at a real charger. An optional extra run uses the real
 `aioesphomeapi==46.25.0`, in a venv.
 
@@ -1607,7 +1750,7 @@ at a real charger. An optional extra run uses the real
   `timeout`, `ev-zero` and a fake `/sys`: the 3/6/9/12 schedule, the level 1 profile choice and its
   `device connect` fallback, the level 2 escalation to the driver reset (and when it must not happen), the
   level 2.5 SDIO validation and
-  unbind/bind order and its per-outage cap, the association guard, each reboot inhibitor and the restart-window
+  unbind/bind order and its per-outage cap, the association guard, each reboot inhibitor (including Smart and Boost) and the restart-window
   retry, the latch, the markers, exit traps and `restore_pending`, `nm_hung`, the run budget, the lock and the
   IPv4-only target. `--dropin FILE` also runs a rendered `10-ev-zero.conf` through the hard-outage scenario
   (the image builder uses it).
@@ -1686,7 +1829,7 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | # | Test | Pass if |
 |---|---|---|
 | 1 | `ev-zero probe`, with nothing else using the board | Full 76-char record decoded; values plausible. Pilot duty shows 100 % at idle. |
-| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 34 entities, defaults as in §8.2, RSS within the §2.4 budget |
+| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 39 entities, defaults as in §8.2, RSS within the §2.4 budget |
 | 3 | `ev-zero status` while idle for 10 min | `rs485_errors` stable, no reconnects, no SIGSYS in the journal |
 | 4 | Set mode On with the car plugged in | State 12; `charge_duty` 0x215; about 32 A; power and energy accrue. Switching Off brings the current below 1 A within 10 s. |
 | 5 | `systemctl stop ev-zero` mid-charge | Current below 1 A within 10 s; journal shows "board confirmed duty 0" |
@@ -1701,9 +1844,12 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | 14 | **Gateway-only outage (35 min).** HA integration disabled. Keep the access point up but make the gateway unreachable (unplug the router's LAN uplink from the AP, or block the charger at the router) for 35 min. | Level 1 at check 3, level 2 at 6, the driver reset at 9 (although associated), then the cycle repeats; from check 12 "no reboot: … associated" (or "connected"); boot_id unchanged. After the gateway returns, the next check passes and the counter clears. |
 | 15 | **The radio is never left off.** HA disabled; test drop-ins `Environment=WATCHDOG_TARGET=<an unused address on the charger's own subnet>` (on-link, so neither ping nor ARP answers; an off-subnet address would pass on the gateway's ARP entry) and `OnUnitInactiveSec=60s`. At level 2 (check 6), during its 5 s radio-off window, run `sudo systemctl stop ev-zero-wifi-watchdog.service`. Repeat, and this time cut the Pi's power during the window; power it up. | Stop: the radio is back on within seconds, the `radio-off` marker is gone, the unit is not failed (exit 143 counts as success). Power cut: Wi-Fi is back at the latest at the first failed check after boot (about 3–4 min), via the radio-on repair; no marker survives the reboot. |
 | 16 | **Wedged brcmfmac SDIO self-restart (§12.5 level 2.5, R17).** Safety net running; test drop-ins as in 15. Let it reach check 9, in mode Off, then again in mode On with the car charging. | The journal shows the unbind of `mmcN:xxxx:2` then `:1`, the bind of `:1` then `:2`, wlan0 back within 20 s and reconnected; HA reconnects. In mode On the charge continues (`applied_charging: yes`, current unchanged) and nothing reboots. No `Oops`, `WARNING` or `brcmf_` errors in `dmesg`. At most 3 resets in the outage; no reboot before check 12. |
-| 17 | **Guarded reboot (level 3), latch and inhibitors.** Timer drop-in `OnUnitInactiveSec=60s`. Turn the access point's SSID off (wlan0 not associated) for 20 min in mode Off, car unplugged. Then repeat with each inhibitor: `--no-wifi-watchdog-reboot`; `WATCHDOG_MIN_UPTIME_SEC=86400` in a test drop-in; the latch still present; mode On; a charge in progress; Timer with a trusted clock and the car plugged in. | Without inhibitors: one reboot at check 12, logged with the latch; after it, no second reboot while the SSID is still off; with the SSID back, the latch clears after 15 passing checks. With each inhibitor: "no reboot: <reason>", boot_id unchanged, levels 1, 2 and 2.5 continue. |
+| 17 | **Guarded reboot (level 3), latch and inhibitors.** Timer drop-in `OnUnitInactiveSec=60s`. Turn the access point's SSID off (wlan0 not associated) for 20 min in mode Off, car unplugged. Then repeat with each inhibitor: `--no-wifi-watchdog-reboot`; `WATCHDOG_MIN_UPTIME_SEC=86400` in a test drop-in; the latch still present; mode On; a charge in progress; Timer with a trusted clock and the car plugged in; Smart with a trusted clock and the car plugged in; Boost on. | Without inhibitors: one reboot at check 12, logged with the latch; after it, no second reboot while the SSID is still off; with the SSID back, the latch clears after 15 passing checks. With each inhibitor: "no reboot: <reason>", boot_id unchanged, levels 1, 2 and 2.5 continue. |
 | 18 | **Whole-house power cut, local NTP.** With `--ntp` pointing at the router and mode Timer, cut the power to the charger and the router together; restore both. Time each step. | `ev-zero.service` starts without waiting for the network; Wi-Fi connects with no watchdog action (or one radio-on repair); the identity keeps the same HA device; HA reconnects; `90-ev-zero-timesyncd` nudges `systemd-timesyncd` and Clock Synced turns on within about 15 s of Wi-Fi connecting (once the router's NTP answers); Timer follows its windows from then on. Record the times; if NTP takes over 5 min, note the fail-open start (R12). |
 | 19 | **`--hw-watchdog` paths.** (a) Mode On, car charging: press HA **Restart**. (b) Idle in mode Off: `echo 1 \| sudo tee /proc/sys/kernel/sysrq; echo c \| sudo tee /proc/sysrq-trigger`. (c) Start `make deploy`, then drop the SSH session (kill the client, or turn the workstation's Wi-Fi off) mid-install. | (a) duty 0 first, then a clean reboot, no hardware reset. (b) The Pi resets within ~16 s (`max_hw_heartbeat_ms`) and boots normally. (c) The install finishes (`ev-zero-install` unit, `/root/ev-zero-install.log`), `ev-zero` is active and nothing was reset. |
+| 20 | Smart mode: send a list from Home Assistant, then clear it. | With the list, power starts within 20 s of a window's start and stops within 20 s of its end; with the list cleared the charger follows its timers. |
+| 21 | Boost: switch it on in Smart outside a window; then stop the car taking power, and separately unplug it. | Power within 20 s; Boost turns itself off about 5 min after the car stops taking power, and on unplug. |
+| 22 | Power cut in Smart mode with the car plugged in and Wi-Fi off. | No power for 5 min, then power; with Wi-Fi back, the list or the timers decide again. |
 
 After the tests, a **24-hour soak** in normal use: `make device-check` OK, `systemctl --failed` empty, no watchdog
 level in the journal, RSS within §2.4, `rs485_errors` stable.
@@ -1764,6 +1910,7 @@ inside the image root, never on the build host.
 | R15 | Image builder on a newer base image: its first-boot tooling (user wizard, `userconf.txt`, cloud-init, `systemd-firstboot`, netplan, SSH socket activation and drop-ins, SSH host-key regeneration, `rfkill` defaults, login shell defaults, `early-watchdog` DTB overrides) changes between Raspberry Pi OS releases, and `_latest` moves without notice | The builder sets up the admin user in the image with `/bin/bash` (renaming `pi` and `/etc/subuid`/`/etc/subgid`), enables `getty@tty1.service`, writes passwordless `sudo` when there is no password, disables the user wizard and its SSH banner, disables cloud-init, masks `systemd-firstboot`, disables `systemd-networkd`, enables `NetworkManager-dispatcher.service`, refuses a netplan `wifis:`, pins first-boot presets in `/etc/systemd/system-preset/00-ev-zero.preset`, raises `DefaultDeviceTimeoutSec=5min`, orders `regenerate_ssh_host_keys.service` after `sysinit.target` (`Nice=19`), raises the `systemd-machine-id-commit.service` and `systemd-sysusers.service` start timeouts to 5 min, adds `rfkill.default_state=1` + `zz-ev-zero-rfkill.conf`, enables `ssh.service` (not the socket), writes `00-ev-zero-ssh.conf` and checks it with `sshd -T`, and installs `ev-zero-ssh-hostkeys.service`. It accepts only `bookworm`/`trixie` unless overridden, can pin `BASE_IMAGE_SHA256`, and `verify-image.sh` checks V1–V10. Run `make device-check` and the §13.6 checklist on each new base release. |
 | R16 | What the charger board connects to GPIO14/15 (UART0 TXD/RXD) is unverified; with `disable-bt` the firmware would enable the PL011 UART and a serial console there, transmitting boot and login output into an unknown circuit | Belts-and-braces: `enable_uart=0` whenever Bluetooth is disabled, serial `console=` tokens stripped from `cmdline.txt` (saved in `/usr/local/share/ev-zero/cmdline-serial-console`), `hciuart` drop-in, `--keep-bt` restores the stock state; `device-check.sh` reads the pin functions, `/proc/cmdline`, `cmdline.txt` and active `serial-getty@*` units; commissioning test 11; fall back to `dtparam=uart0=off` if the pins still show ALT0 |
 | R17 | Unbinding and rebinding the brcmfmac SDIO functions (level 2.5) hits a kernel or driver fault (oops, hang, chip not returning) on some kernel | Only after 9 failed checks, or after 6 when level 2 leaves wlan0 neither connected nor associated (§12.5), at most 3 per outage; strict validation of the SDIO functions (never the MMC host); descending unbind, ascending bind; `rebind-pending` marker, exit trap and `restore_pending` rebind; the guarded reboot at check 12 remains the fallback, and `--hw-watchdog` catches a kernel hang; `WATCHDOG_DRIVER_RESET=no` in a drop-in turns it off; commissioning test 16 |
+| R18 | Smart mode relies on Home Assistant and the supplier's integration to deliver the plan; an integration change, a wrong automation or a long outage leaves the charger with a stale or empty list | With no window held Smart is Timer mode (§8.9.2), so a set timer still charges the car; the documented notification reports "no plan"; the list, its count and when it last arrived are entities and `status` lines; an invalid list never replaces a good one |
 
 ---
 
@@ -1800,6 +1947,8 @@ inside the image root, never on the build host.
     - the controller board's watchdog and limits are EO's and are not verified by EV-Zero;
     - tested on one unit; hardware variants may differ;
     - not compliant with the Smart Charge Points Regulations;
+  - `dashboard.md`: the dashboard card and example charts;
+  - `smart-mode.md`: Smart mode and Boost for the user, with the Home Assistant automations (placeholders only, no real ids);
   - `reference/`: the pinned ESPHome proto files with their provenance, and the test vectors with the
     generators that produce them.
 - **`tools/image-builder/README.md`:** host setup (Linux, WSL2, qemu-user-static), the validate-only `-n` run,

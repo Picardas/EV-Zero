@@ -46,6 +46,8 @@ type harness struct {
 	fail  bool
 	reply func(duty uint16) PollResult
 	logs  []LogLine
+	// wall clock at t0; zero: no wall given.
+	wall time.Time
 }
 
 func newHarness(t *testing.T, s model.Settings, src rand.Source) *harness {
@@ -66,7 +68,13 @@ func settings(mode model.Mode, delay bool, timers ...model.Timer) model.Settings
 
 // tick runs Plan and Apply at h.now and returns the duty and outcome.
 func (h *harness) tick() (uint16, Outcome) {
-	duty := h.c.Plan(Inputs{Now: h.now, Minute: h.minute, ClockTrusted: h.trusted, FailOpen: h.failOpen})
+	in := Inputs{Now: h.now, Minute: h.minute, ClockTrusted: h.trusted, FailOpen: h.failOpen}
+	if !h.wall.IsZero() {
+		w := h.wall.Add(h.now.Sub(t0))
+		h.minute = w.Hour()*60 + w.Minute()
+		in.Minute, in.Wall = h.minute, w
+	}
+	duty := h.c.Plan(in)
 	var res PollResult
 	switch {
 	case h.reply != nil:
@@ -1116,7 +1124,7 @@ func TestCommands(t *testing.T) {
 	}
 
 	bad := []model.Command{
-		model.SetMode{Mode: 3},
+		model.SetMode{Mode: 4},
 		model.SetTimerEnabled{Index: 2},
 		model.SetTimerEnabled{Index: -1},
 		model.SetTimerStart{Index: 0, Minute: 1440},

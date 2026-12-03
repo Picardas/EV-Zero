@@ -249,6 +249,71 @@ func (LogLevel) EnumDescriptor() ([]byte, []int) {
 	return file_api_subset_proto_rawDescGZIP(), []int{3}
 }
 
+// ==================== USER-DEFINES SERVICES ====================
+type ServiceArgType int32
+
+const (
+	ServiceArgType_SERVICE_ARG_TYPE_BOOL         ServiceArgType = 0
+	ServiceArgType_SERVICE_ARG_TYPE_INT          ServiceArgType = 1
+	ServiceArgType_SERVICE_ARG_TYPE_FLOAT        ServiceArgType = 2
+	ServiceArgType_SERVICE_ARG_TYPE_STRING       ServiceArgType = 3
+	ServiceArgType_SERVICE_ARG_TYPE_BOOL_ARRAY   ServiceArgType = 4
+	ServiceArgType_SERVICE_ARG_TYPE_INT_ARRAY    ServiceArgType = 5
+	ServiceArgType_SERVICE_ARG_TYPE_FLOAT_ARRAY  ServiceArgType = 6
+	ServiceArgType_SERVICE_ARG_TYPE_STRING_ARRAY ServiceArgType = 7
+)
+
+// Enum value maps for ServiceArgType.
+var (
+	ServiceArgType_name = map[int32]string{
+		0: "SERVICE_ARG_TYPE_BOOL",
+		1: "SERVICE_ARG_TYPE_INT",
+		2: "SERVICE_ARG_TYPE_FLOAT",
+		3: "SERVICE_ARG_TYPE_STRING",
+		4: "SERVICE_ARG_TYPE_BOOL_ARRAY",
+		5: "SERVICE_ARG_TYPE_INT_ARRAY",
+		6: "SERVICE_ARG_TYPE_FLOAT_ARRAY",
+		7: "SERVICE_ARG_TYPE_STRING_ARRAY",
+	}
+	ServiceArgType_value = map[string]int32{
+		"SERVICE_ARG_TYPE_BOOL":         0,
+		"SERVICE_ARG_TYPE_INT":          1,
+		"SERVICE_ARG_TYPE_FLOAT":        2,
+		"SERVICE_ARG_TYPE_STRING":       3,
+		"SERVICE_ARG_TYPE_BOOL_ARRAY":   4,
+		"SERVICE_ARG_TYPE_INT_ARRAY":    5,
+		"SERVICE_ARG_TYPE_FLOAT_ARRAY":  6,
+		"SERVICE_ARG_TYPE_STRING_ARRAY": 7,
+	}
+)
+
+func (x ServiceArgType) Enum() *ServiceArgType {
+	p := new(ServiceArgType)
+	*p = x
+	return p
+}
+
+func (x ServiceArgType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ServiceArgType) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_subset_proto_enumTypes[4].Descriptor()
+}
+
+func (ServiceArgType) Type() protoreflect.EnumType {
+	return &file_api_subset_proto_enumTypes[4]
+}
+
+func (x ServiceArgType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ServiceArgType.Descriptor instead.
+func (ServiceArgType) EnumDescriptor() ([]byte, []int) {
+	return file_api_subset_proto_rawDescGZIP(), []int{4}
+}
+
 // ==================== NUMBER ====================
 type NumberMode int32
 
@@ -283,11 +348,11 @@ func (x NumberMode) String() string {
 }
 
 func (NumberMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_api_subset_proto_enumTypes[4].Descriptor()
+	return file_api_subset_proto_enumTypes[5].Descriptor()
 }
 
 func (NumberMode) Type() protoreflect.EnumType {
-	return &file_api_subset_proto_enumTypes[4]
+	return &file_api_subset_proto_enumTypes[5]
 }
 
 func (x NumberMode) Number() protoreflect.EnumNumber {
@@ -296,7 +361,7 @@ func (x NumberMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NumberMode.Descriptor instead.
 func (NumberMode) EnumDescriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{4}
+	return file_api_subset_proto_rawDescGZIP(), []int{5}
 }
 
 // Message sent at the beginning of each connection
@@ -2095,6 +2160,279 @@ func (x *SubscribeLogsResponse) GetSendFailed() bool {
 	return false
 }
 
+type ListEntitiesServicesArgument struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Type          ServiceArgType         `protobuf:"varint,2,opt,name=type,proto3,enum=ServiceArgType" json:"type,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListEntitiesServicesArgument) Reset() {
+	*x = ListEntitiesServicesArgument{}
+	mi := &file_api_subset_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListEntitiesServicesArgument) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListEntitiesServicesArgument) ProtoMessage() {}
+
+func (x *ListEntitiesServicesArgument) ProtoReflect() protoreflect.Message {
+	mi := &file_api_subset_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListEntitiesServicesArgument.ProtoReflect.Descriptor instead.
+func (*ListEntitiesServicesArgument) Descriptor() ([]byte, []int) {
+	return file_api_subset_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *ListEntitiesServicesArgument) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ListEntitiesServicesArgument) GetType() ServiceArgType {
+	if x != nil {
+		return x.Type
+	}
+	return ServiceArgType_SERVICE_ARG_TYPE_BOOL
+}
+
+type ListEntitiesServicesResponse struct {
+	state         protoimpl.MessageState          `protogen:"open.v1"`
+	Name          string                          `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Key           uint32                          `protobuf:"fixed32,2,opt,name=key,proto3" json:"key,omitempty"`
+	Args          []*ListEntitiesServicesArgument `protobuf:"bytes,3,rep,name=args,proto3" json:"args,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListEntitiesServicesResponse) Reset() {
+	*x = ListEntitiesServicesResponse{}
+	mi := &file_api_subset_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListEntitiesServicesResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListEntitiesServicesResponse) ProtoMessage() {}
+
+func (x *ListEntitiesServicesResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_api_subset_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListEntitiesServicesResponse.ProtoReflect.Descriptor instead.
+func (*ListEntitiesServicesResponse) Descriptor() ([]byte, []int) {
+	return file_api_subset_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *ListEntitiesServicesResponse) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ListEntitiesServicesResponse) GetKey() uint32 {
+	if x != nil {
+		return x.Key
+	}
+	return 0
+}
+
+func (x *ListEntitiesServicesResponse) GetArgs() []*ListEntitiesServicesArgument {
+	if x != nil {
+		return x.Args
+	}
+	return nil
+}
+
+type ExecuteServiceArgument struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Bool_     bool                   `protobuf:"varint,1,opt,name=bool_,json=bool,proto3" json:"bool_,omitempty"`
+	LegacyInt int32                  `protobuf:"varint,2,opt,name=legacy_int,json=legacyInt,proto3" json:"legacy_int,omitempty"`
+	Float_    float32                `protobuf:"fixed32,3,opt,name=float_,json=float,proto3" json:"float_,omitempty"`
+	String_   string                 `protobuf:"bytes,4,opt,name=string_,json=string,proto3" json:"string_,omitempty"`
+	// ESPHome 1.14 (api v1.3) make int a signed value
+	Int_          int32     `protobuf:"zigzag32,5,opt,name=int_,json=int,proto3" json:"int_,omitempty"`
+	BoolArray     []bool    `protobuf:"varint,6,rep,name=bool_array,json=boolArray,proto3" json:"bool_array,omitempty"`
+	IntArray      []int32   `protobuf:"zigzag32,7,rep,name=int_array,json=intArray,proto3" json:"int_array,omitempty"`
+	FloatArray    []float32 `protobuf:"fixed32,8,rep,name=float_array,json=floatArray,proto3" json:"float_array,omitempty"`
+	StringArray   []string  `protobuf:"bytes,9,rep,name=string_array,json=stringArray,proto3" json:"string_array,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExecuteServiceArgument) Reset() {
+	*x = ExecuteServiceArgument{}
+	mi := &file_api_subset_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExecuteServiceArgument) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExecuteServiceArgument) ProtoMessage() {}
+
+func (x *ExecuteServiceArgument) ProtoReflect() protoreflect.Message {
+	mi := &file_api_subset_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExecuteServiceArgument.ProtoReflect.Descriptor instead.
+func (*ExecuteServiceArgument) Descriptor() ([]byte, []int) {
+	return file_api_subset_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *ExecuteServiceArgument) GetBool_() bool {
+	if x != nil {
+		return x.Bool_
+	}
+	return false
+}
+
+func (x *ExecuteServiceArgument) GetLegacyInt() int32 {
+	if x != nil {
+		return x.LegacyInt
+	}
+	return 0
+}
+
+func (x *ExecuteServiceArgument) GetFloat_() float32 {
+	if x != nil {
+		return x.Float_
+	}
+	return 0
+}
+
+func (x *ExecuteServiceArgument) GetString_() string {
+	if x != nil {
+		return x.String_
+	}
+	return ""
+}
+
+func (x *ExecuteServiceArgument) GetInt_() int32 {
+	if x != nil {
+		return x.Int_
+	}
+	return 0
+}
+
+func (x *ExecuteServiceArgument) GetBoolArray() []bool {
+	if x != nil {
+		return x.BoolArray
+	}
+	return nil
+}
+
+func (x *ExecuteServiceArgument) GetIntArray() []int32 {
+	if x != nil {
+		return x.IntArray
+	}
+	return nil
+}
+
+func (x *ExecuteServiceArgument) GetFloatArray() []float32 {
+	if x != nil {
+		return x.FloatArray
+	}
+	return nil
+}
+
+func (x *ExecuteServiceArgument) GetStringArray() []string {
+	if x != nil {
+		return x.StringArray
+	}
+	return nil
+}
+
+type ExecuteServiceRequest struct {
+	state         protoimpl.MessageState    `protogen:"open.v1"`
+	Key           uint32                    `protobuf:"fixed32,1,opt,name=key,proto3" json:"key,omitempty"`
+	Args          []*ExecuteServiceArgument `protobuf:"bytes,2,rep,name=args,proto3" json:"args,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExecuteServiceRequest) Reset() {
+	*x = ExecuteServiceRequest{}
+	mi := &file_api_subset_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExecuteServiceRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExecuteServiceRequest) ProtoMessage() {}
+
+func (x *ExecuteServiceRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_subset_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExecuteServiceRequest.ProtoReflect.Descriptor instead.
+func (*ExecuteServiceRequest) Descriptor() ([]byte, []int) {
+	return file_api_subset_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *ExecuteServiceRequest) GetKey() uint32 {
+	if x != nil {
+		return x.Key
+	}
+	return 0
+}
+
+func (x *ExecuteServiceRequest) GetArgs() []*ExecuteServiceArgument {
+	if x != nil {
+		return x.Args
+	}
+	return nil
+}
+
 type ListEntitiesNumberResponse struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	ObjectId          string                 `protobuf:"bytes,1,opt,name=object_id,json=objectId,proto3" json:"object_id,omitempty"`
@@ -2117,7 +2455,7 @@ type ListEntitiesNumberResponse struct {
 
 func (x *ListEntitiesNumberResponse) Reset() {
 	*x = ListEntitiesNumberResponse{}
-	mi := &file_api_subset_proto_msgTypes[26]
+	mi := &file_api_subset_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2129,7 +2467,7 @@ func (x *ListEntitiesNumberResponse) String() string {
 func (*ListEntitiesNumberResponse) ProtoMessage() {}
 
 func (x *ListEntitiesNumberResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_subset_proto_msgTypes[26]
+	mi := &file_api_subset_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2142,7 +2480,7 @@ func (x *ListEntitiesNumberResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEntitiesNumberResponse.ProtoReflect.Descriptor instead.
 func (*ListEntitiesNumberResponse) Descriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{26}
+	return file_api_subset_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *ListEntitiesNumberResponse) GetObjectId() string {
@@ -2257,7 +2595,7 @@ type NumberStateResponse struct {
 
 func (x *NumberStateResponse) Reset() {
 	*x = NumberStateResponse{}
-	mi := &file_api_subset_proto_msgTypes[27]
+	mi := &file_api_subset_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2269,7 +2607,7 @@ func (x *NumberStateResponse) String() string {
 func (*NumberStateResponse) ProtoMessage() {}
 
 func (x *NumberStateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_subset_proto_msgTypes[27]
+	mi := &file_api_subset_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2282,7 +2620,7 @@ func (x *NumberStateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NumberStateResponse.ProtoReflect.Descriptor instead.
 func (*NumberStateResponse) Descriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{27}
+	return file_api_subset_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *NumberStateResponse) GetKey() uint32 {
@@ -2324,7 +2662,7 @@ type NumberCommandRequest struct {
 
 func (x *NumberCommandRequest) Reset() {
 	*x = NumberCommandRequest{}
-	mi := &file_api_subset_proto_msgTypes[28]
+	mi := &file_api_subset_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2336,7 +2674,7 @@ func (x *NumberCommandRequest) String() string {
 func (*NumberCommandRequest) ProtoMessage() {}
 
 func (x *NumberCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_subset_proto_msgTypes[28]
+	mi := &file_api_subset_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2349,7 +2687,7 @@ func (x *NumberCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NumberCommandRequest.ProtoReflect.Descriptor instead.
 func (*NumberCommandRequest) Descriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{28}
+	return file_api_subset_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *NumberCommandRequest) GetKey() uint32 {
@@ -2391,7 +2729,7 @@ type ListEntitiesSelectResponse struct {
 
 func (x *ListEntitiesSelectResponse) Reset() {
 	*x = ListEntitiesSelectResponse{}
-	mi := &file_api_subset_proto_msgTypes[29]
+	mi := &file_api_subset_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2403,7 +2741,7 @@ func (x *ListEntitiesSelectResponse) String() string {
 func (*ListEntitiesSelectResponse) ProtoMessage() {}
 
 func (x *ListEntitiesSelectResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_subset_proto_msgTypes[29]
+	mi := &file_api_subset_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2416,7 +2754,7 @@ func (x *ListEntitiesSelectResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEntitiesSelectResponse.ProtoReflect.Descriptor instead.
 func (*ListEntitiesSelectResponse) Descriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{29}
+	return file_api_subset_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ListEntitiesSelectResponse) GetObjectId() string {
@@ -2496,7 +2834,7 @@ type SelectStateResponse struct {
 
 func (x *SelectStateResponse) Reset() {
 	*x = SelectStateResponse{}
-	mi := &file_api_subset_proto_msgTypes[30]
+	mi := &file_api_subset_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2508,7 +2846,7 @@ func (x *SelectStateResponse) String() string {
 func (*SelectStateResponse) ProtoMessage() {}
 
 func (x *SelectStateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_subset_proto_msgTypes[30]
+	mi := &file_api_subset_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2521,7 +2859,7 @@ func (x *SelectStateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelectStateResponse.ProtoReflect.Descriptor instead.
 func (*SelectStateResponse) Descriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{30}
+	return file_api_subset_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *SelectStateResponse) GetKey() uint32 {
@@ -2563,7 +2901,7 @@ type SelectCommandRequest struct {
 
 func (x *SelectCommandRequest) Reset() {
 	*x = SelectCommandRequest{}
-	mi := &file_api_subset_proto_msgTypes[31]
+	mi := &file_api_subset_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2575,7 +2913,7 @@ func (x *SelectCommandRequest) String() string {
 func (*SelectCommandRequest) ProtoMessage() {}
 
 func (x *SelectCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_subset_proto_msgTypes[31]
+	mi := &file_api_subset_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2588,7 +2926,7 @@ func (x *SelectCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SelectCommandRequest.ProtoReflect.Descriptor instead.
 func (*SelectCommandRequest) Descriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{31}
+	return file_api_subset_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *SelectCommandRequest) GetKey() uint32 {
@@ -2630,7 +2968,7 @@ type ListEntitiesButtonResponse struct {
 
 func (x *ListEntitiesButtonResponse) Reset() {
 	*x = ListEntitiesButtonResponse{}
-	mi := &file_api_subset_proto_msgTypes[32]
+	mi := &file_api_subset_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2642,7 +2980,7 @@ func (x *ListEntitiesButtonResponse) String() string {
 func (*ListEntitiesButtonResponse) ProtoMessage() {}
 
 func (x *ListEntitiesButtonResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_subset_proto_msgTypes[32]
+	mi := &file_api_subset_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2655,7 +2993,7 @@ func (x *ListEntitiesButtonResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEntitiesButtonResponse.ProtoReflect.Descriptor instead.
 func (*ListEntitiesButtonResponse) Descriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{32}
+	return file_api_subset_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ListEntitiesButtonResponse) GetObjectId() string {
@@ -2731,7 +3069,7 @@ type ButtonCommandRequest struct {
 
 func (x *ButtonCommandRequest) Reset() {
 	*x = ButtonCommandRequest{}
-	mi := &file_api_subset_proto_msgTypes[33]
+	mi := &file_api_subset_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2743,7 +3081,7 @@ func (x *ButtonCommandRequest) String() string {
 func (*ButtonCommandRequest) ProtoMessage() {}
 
 func (x *ButtonCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_subset_proto_msgTypes[33]
+	mi := &file_api_subset_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2756,7 +3094,7 @@ func (x *ButtonCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ButtonCommandRequest.ProtoReflect.Descriptor instead.
 func (*ButtonCommandRequest) Descriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{33}
+	return file_api_subset_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *ButtonCommandRequest) GetKey() uint32 {
@@ -2790,7 +3128,7 @@ type ListEntitiesTimeResponse struct {
 
 func (x *ListEntitiesTimeResponse) Reset() {
 	*x = ListEntitiesTimeResponse{}
-	mi := &file_api_subset_proto_msgTypes[34]
+	mi := &file_api_subset_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2802,7 +3140,7 @@ func (x *ListEntitiesTimeResponse) String() string {
 func (*ListEntitiesTimeResponse) ProtoMessage() {}
 
 func (x *ListEntitiesTimeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_subset_proto_msgTypes[34]
+	mi := &file_api_subset_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2815,7 +3153,7 @@ func (x *ListEntitiesTimeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEntitiesTimeResponse.ProtoReflect.Descriptor instead.
 func (*ListEntitiesTimeResponse) Descriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{34}
+	return file_api_subset_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *ListEntitiesTimeResponse) GetObjectId() string {
@@ -2890,7 +3228,7 @@ type TimeStateResponse struct {
 
 func (x *TimeStateResponse) Reset() {
 	*x = TimeStateResponse{}
-	mi := &file_api_subset_proto_msgTypes[35]
+	mi := &file_api_subset_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2902,7 +3240,7 @@ func (x *TimeStateResponse) String() string {
 func (*TimeStateResponse) ProtoMessage() {}
 
 func (x *TimeStateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_api_subset_proto_msgTypes[35]
+	mi := &file_api_subset_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2915,7 +3253,7 @@ func (x *TimeStateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TimeStateResponse.ProtoReflect.Descriptor instead.
 func (*TimeStateResponse) Descriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{35}
+	return file_api_subset_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *TimeStateResponse) GetKey() uint32 {
@@ -2973,7 +3311,7 @@ type TimeCommandRequest struct {
 
 func (x *TimeCommandRequest) Reset() {
 	*x = TimeCommandRequest{}
-	mi := &file_api_subset_proto_msgTypes[36]
+	mi := &file_api_subset_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2985,7 +3323,7 @@ func (x *TimeCommandRequest) String() string {
 func (*TimeCommandRequest) ProtoMessage() {}
 
 func (x *TimeCommandRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_subset_proto_msgTypes[36]
+	mi := &file_api_subset_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2998,7 +3336,7 @@ func (x *TimeCommandRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TimeCommandRequest.ProtoReflect.Descriptor instead.
 func (*TimeCommandRequest) Descriptor() ([]byte, []int) {
-	return file_api_subset_proto_rawDescGZIP(), []int{36}
+	return file_api_subset_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *TimeCommandRequest) GetKey() uint32 {
@@ -3185,7 +3523,30 @@ const file_api_subset_proto_rawDesc = "" +
 	"\x05level\x18\x01 \x01(\x0e2\t.LogLevelR\x05level\x12\x18\n" +
 	"\amessage\x18\x03 \x01(\fR\amessage\x12\x1f\n" +
 	"\vsend_failed\x18\x04 \x01(\bR\n" +
-	"sendFailed:\f\xe0@\x1d\xe8@\x01\xf8@\x00\x80A\x00\"\x89\x04\n" +
+	"sendFailed:\f\xe0@\x1d\xe8@\x01\xf8@\x00\x80A\x00\"l\n" +
+	"\x1cListEntitiesServicesArgument\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12#\n" +
+	"\x04type\x18\x02 \x01(\x0e2\x0f.ServiceArgTypeR\x04type:\x13\xf2@\x10USE_API_SERVICES\"\x92\x01\n" +
+	"\x1cListEntitiesServicesResponse\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x10\n" +
+	"\x03key\x18\x02 \x01(\aR\x03key\x121\n" +
+	"\x04args\x18\x03 \x03(\v2\x1d.ListEntitiesServicesArgumentR\x04args:\x19\xe0@)\xe8@\x01\xf2@\x10USE_API_SERVICES\"\xb0\x02\n" +
+	"\x16ExecuteServiceArgument\x12\x13\n" +
+	"\x05bool_\x18\x01 \x01(\bR\x04bool\x12\x1d\n" +
+	"\n" +
+	"legacy_int\x18\x02 \x01(\x05R\tlegacyInt\x12\x15\n" +
+	"\x06float_\x18\x03 \x01(\x02R\x05float\x12\x17\n" +
+	"\astring_\x18\x04 \x01(\tR\x06string\x12\x11\n" +
+	"\x04int_\x18\x05 \x01(\x11R\x03int\x12!\n" +
+	"\n" +
+	"bool_array\x18\x06 \x03(\bB\x02\x10\x00R\tboolArray\x12\x1f\n" +
+	"\tint_array\x18\a \x03(\x11B\x02\x10\x00R\bintArray\x12#\n" +
+	"\vfloat_array\x18\b \x03(\x02B\x02\x10\x00R\n" +
+	"floatArray\x12!\n" +
+	"\fstring_array\x18\t \x03(\tR\vstringArray:\x13\xf2@\x10USE_API_SERVICES\"t\n" +
+	"\x15ExecuteServiceRequest\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\aR\x03key\x12+\n" +
+	"\x04args\x18\x02 \x03(\v2\x17.ExecuteServiceArgumentR\x04args:\x1c\xe0@*\xe8@\x02\xf2@\x10USE_API_SERVICES\x80A\x01\"\x89\x04\n" +
 	"\x1aListEntitiesNumberResponse\x12\x1b\n" +
 	"\tobject_id\x18\x01 \x01(\tR\bobjectId\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\aR\x03key\x12\x12\n" +
@@ -3294,7 +3655,16 @@ const file_api_subset_proto_rawDesc = "" +
 	"\x10LOG_LEVEL_CONFIG\x10\x04\x12\x13\n" +
 	"\x0fLOG_LEVEL_DEBUG\x10\x05\x12\x15\n" +
 	"\x11LOG_LEVEL_VERBOSE\x10\x06\x12\x1a\n" +
-	"\x16LOG_LEVEL_VERY_VERBOSE\x10\a*O\n" +
+	"\x16LOG_LEVEL_VERY_VERBOSE\x10\a*\x84\x02\n" +
+	"\x0eServiceArgType\x12\x19\n" +
+	"\x15SERVICE_ARG_TYPE_BOOL\x10\x00\x12\x18\n" +
+	"\x14SERVICE_ARG_TYPE_INT\x10\x01\x12\x1a\n" +
+	"\x16SERVICE_ARG_TYPE_FLOAT\x10\x02\x12\x1b\n" +
+	"\x17SERVICE_ARG_TYPE_STRING\x10\x03\x12\x1f\n" +
+	"\x1bSERVICE_ARG_TYPE_BOOL_ARRAY\x10\x04\x12\x1e\n" +
+	"\x1aSERVICE_ARG_TYPE_INT_ARRAY\x10\x05\x12 \n" +
+	"\x1cSERVICE_ARG_TYPE_FLOAT_ARRAY\x10\x06\x12!\n" +
+	"\x1dSERVICE_ARG_TYPE_STRING_ARRAY\x10\a*O\n" +
 	"\n" +
 	"NumberMode\x12\x14\n" +
 	"\x10NUMBER_MODE_AUTO\x10\x00\x12\x13\n" +
@@ -3313,56 +3683,61 @@ func file_api_subset_proto_rawDescGZIP() []byte {
 	return file_api_subset_proto_rawDescData
 }
 
-var file_api_subset_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_api_subset_proto_msgTypes = make([]protoimpl.MessageInfo, 37)
+var file_api_subset_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
+var file_api_subset_proto_msgTypes = make([]protoimpl.MessageInfo, 41)
 var file_api_subset_proto_goTypes = []any{
 	(EntityCategory)(0),                      // 0: EntityCategory
 	(SensorStateClass)(0),                    // 1: SensorStateClass
 	(SensorLastResetType)(0),                 // 2: SensorLastResetType
 	(LogLevel)(0),                            // 3: LogLevel
-	(NumberMode)(0),                          // 4: NumberMode
-	(*HelloRequest)(nil),                     // 5: HelloRequest
-	(*HelloResponse)(nil),                    // 6: HelloResponse
-	(*ConnectRequest)(nil),                   // 7: ConnectRequest
-	(*ConnectResponse)(nil),                  // 8: ConnectResponse
-	(*DisconnectRequest)(nil),                // 9: DisconnectRequest
-	(*DisconnectResponse)(nil),               // 10: DisconnectResponse
-	(*PingRequest)(nil),                      // 11: PingRequest
-	(*PingResponse)(nil),                     // 12: PingResponse
-	(*DeviceInfoRequest)(nil),                // 13: DeviceInfoRequest
-	(*AreaInfo)(nil),                         // 14: AreaInfo
-	(*DeviceInfo)(nil),                       // 15: DeviceInfo
-	(*DeviceInfoResponse)(nil),               // 16: DeviceInfoResponse
-	(*ListEntitiesRequest)(nil),              // 17: ListEntitiesRequest
-	(*ListEntitiesDoneResponse)(nil),         // 18: ListEntitiesDoneResponse
-	(*SubscribeStatesRequest)(nil),           // 19: SubscribeStatesRequest
-	(*ListEntitiesBinarySensorResponse)(nil), // 20: ListEntitiesBinarySensorResponse
-	(*BinarySensorStateResponse)(nil),        // 21: BinarySensorStateResponse
-	(*ListEntitiesSensorResponse)(nil),       // 22: ListEntitiesSensorResponse
-	(*SensorStateResponse)(nil),              // 23: SensorStateResponse
-	(*ListEntitiesSwitchResponse)(nil),       // 24: ListEntitiesSwitchResponse
-	(*SwitchStateResponse)(nil),              // 25: SwitchStateResponse
-	(*SwitchCommandRequest)(nil),             // 26: SwitchCommandRequest
-	(*ListEntitiesTextSensorResponse)(nil),   // 27: ListEntitiesTextSensorResponse
-	(*TextSensorStateResponse)(nil),          // 28: TextSensorStateResponse
-	(*SubscribeLogsRequest)(nil),             // 29: SubscribeLogsRequest
-	(*SubscribeLogsResponse)(nil),            // 30: SubscribeLogsResponse
-	(*ListEntitiesNumberResponse)(nil),       // 31: ListEntitiesNumberResponse
-	(*NumberStateResponse)(nil),              // 32: NumberStateResponse
-	(*NumberCommandRequest)(nil),             // 33: NumberCommandRequest
-	(*ListEntitiesSelectResponse)(nil),       // 34: ListEntitiesSelectResponse
-	(*SelectStateResponse)(nil),              // 35: SelectStateResponse
-	(*SelectCommandRequest)(nil),             // 36: SelectCommandRequest
-	(*ListEntitiesButtonResponse)(nil),       // 37: ListEntitiesButtonResponse
-	(*ButtonCommandRequest)(nil),             // 38: ButtonCommandRequest
-	(*ListEntitiesTimeResponse)(nil),         // 39: ListEntitiesTimeResponse
-	(*TimeStateResponse)(nil),                // 40: TimeStateResponse
-	(*TimeCommandRequest)(nil),               // 41: TimeCommandRequest
+	(ServiceArgType)(0),                      // 4: ServiceArgType
+	(NumberMode)(0),                          // 5: NumberMode
+	(*HelloRequest)(nil),                     // 6: HelloRequest
+	(*HelloResponse)(nil),                    // 7: HelloResponse
+	(*ConnectRequest)(nil),                   // 8: ConnectRequest
+	(*ConnectResponse)(nil),                  // 9: ConnectResponse
+	(*DisconnectRequest)(nil),                // 10: DisconnectRequest
+	(*DisconnectResponse)(nil),               // 11: DisconnectResponse
+	(*PingRequest)(nil),                      // 12: PingRequest
+	(*PingResponse)(nil),                     // 13: PingResponse
+	(*DeviceInfoRequest)(nil),                // 14: DeviceInfoRequest
+	(*AreaInfo)(nil),                         // 15: AreaInfo
+	(*DeviceInfo)(nil),                       // 16: DeviceInfo
+	(*DeviceInfoResponse)(nil),               // 17: DeviceInfoResponse
+	(*ListEntitiesRequest)(nil),              // 18: ListEntitiesRequest
+	(*ListEntitiesDoneResponse)(nil),         // 19: ListEntitiesDoneResponse
+	(*SubscribeStatesRequest)(nil),           // 20: SubscribeStatesRequest
+	(*ListEntitiesBinarySensorResponse)(nil), // 21: ListEntitiesBinarySensorResponse
+	(*BinarySensorStateResponse)(nil),        // 22: BinarySensorStateResponse
+	(*ListEntitiesSensorResponse)(nil),       // 23: ListEntitiesSensorResponse
+	(*SensorStateResponse)(nil),              // 24: SensorStateResponse
+	(*ListEntitiesSwitchResponse)(nil),       // 25: ListEntitiesSwitchResponse
+	(*SwitchStateResponse)(nil),              // 26: SwitchStateResponse
+	(*SwitchCommandRequest)(nil),             // 27: SwitchCommandRequest
+	(*ListEntitiesTextSensorResponse)(nil),   // 28: ListEntitiesTextSensorResponse
+	(*TextSensorStateResponse)(nil),          // 29: TextSensorStateResponse
+	(*SubscribeLogsRequest)(nil),             // 30: SubscribeLogsRequest
+	(*SubscribeLogsResponse)(nil),            // 31: SubscribeLogsResponse
+	(*ListEntitiesServicesArgument)(nil),     // 32: ListEntitiesServicesArgument
+	(*ListEntitiesServicesResponse)(nil),     // 33: ListEntitiesServicesResponse
+	(*ExecuteServiceArgument)(nil),           // 34: ExecuteServiceArgument
+	(*ExecuteServiceRequest)(nil),            // 35: ExecuteServiceRequest
+	(*ListEntitiesNumberResponse)(nil),       // 36: ListEntitiesNumberResponse
+	(*NumberStateResponse)(nil),              // 37: NumberStateResponse
+	(*NumberCommandRequest)(nil),             // 38: NumberCommandRequest
+	(*ListEntitiesSelectResponse)(nil),       // 39: ListEntitiesSelectResponse
+	(*SelectStateResponse)(nil),              // 40: SelectStateResponse
+	(*SelectCommandRequest)(nil),             // 41: SelectCommandRequest
+	(*ListEntitiesButtonResponse)(nil),       // 42: ListEntitiesButtonResponse
+	(*ButtonCommandRequest)(nil),             // 43: ButtonCommandRequest
+	(*ListEntitiesTimeResponse)(nil),         // 44: ListEntitiesTimeResponse
+	(*TimeStateResponse)(nil),                // 45: TimeStateResponse
+	(*TimeCommandRequest)(nil),               // 46: TimeCommandRequest
 }
 var file_api_subset_proto_depIdxs = []int32{
-	15, // 0: DeviceInfoResponse.devices:type_name -> DeviceInfo
-	14, // 1: DeviceInfoResponse.areas:type_name -> AreaInfo
-	14, // 2: DeviceInfoResponse.area:type_name -> AreaInfo
+	16, // 0: DeviceInfoResponse.devices:type_name -> DeviceInfo
+	15, // 1: DeviceInfoResponse.areas:type_name -> AreaInfo
+	15, // 2: DeviceInfoResponse.area:type_name -> AreaInfo
 	0,  // 3: ListEntitiesBinarySensorResponse.entity_category:type_name -> EntityCategory
 	1,  // 4: ListEntitiesSensorResponse.state_class:type_name -> SensorStateClass
 	2,  // 5: ListEntitiesSensorResponse.legacy_last_reset_type:type_name -> SensorLastResetType
@@ -3371,16 +3746,19 @@ var file_api_subset_proto_depIdxs = []int32{
 	0,  // 8: ListEntitiesTextSensorResponse.entity_category:type_name -> EntityCategory
 	3,  // 9: SubscribeLogsRequest.level:type_name -> LogLevel
 	3,  // 10: SubscribeLogsResponse.level:type_name -> LogLevel
-	0,  // 11: ListEntitiesNumberResponse.entity_category:type_name -> EntityCategory
-	4,  // 12: ListEntitiesNumberResponse.mode:type_name -> NumberMode
-	0,  // 13: ListEntitiesSelectResponse.entity_category:type_name -> EntityCategory
-	0,  // 14: ListEntitiesButtonResponse.entity_category:type_name -> EntityCategory
-	0,  // 15: ListEntitiesTimeResponse.entity_category:type_name -> EntityCategory
-	16, // [16:16] is the sub-list for method output_type
-	16, // [16:16] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	4,  // 11: ListEntitiesServicesArgument.type:type_name -> ServiceArgType
+	32, // 12: ListEntitiesServicesResponse.args:type_name -> ListEntitiesServicesArgument
+	34, // 13: ExecuteServiceRequest.args:type_name -> ExecuteServiceArgument
+	0,  // 14: ListEntitiesNumberResponse.entity_category:type_name -> EntityCategory
+	5,  // 15: ListEntitiesNumberResponse.mode:type_name -> NumberMode
+	0,  // 16: ListEntitiesSelectResponse.entity_category:type_name -> EntityCategory
+	0,  // 17: ListEntitiesButtonResponse.entity_category:type_name -> EntityCategory
+	0,  // 18: ListEntitiesTimeResponse.entity_category:type_name -> EntityCategory
+	19, // [19:19] is the sub-list for method output_type
+	19, // [19:19] is the sub-list for method input_type
+	19, // [19:19] is the sub-list for extension type_name
+	19, // [19:19] is the sub-list for extension extendee
+	0,  // [0:19] is the sub-list for field type_name
 }
 
 func init() { file_api_subset_proto_init() }
@@ -3394,8 +3772,8 @@ func file_api_subset_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_subset_proto_rawDesc), len(file_api_subset_proto_rawDesc)),
-			NumEnums:      5,
-			NumMessages:   37,
+			NumEnums:      6,
+			NumMessages:   41,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
