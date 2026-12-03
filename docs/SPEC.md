@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| Version | 0.5 |
+| Version | 0.6 |
 | Status | Describes the implementation in this repository. Behaviour changes update this document in the same commit. |
-| Date | 2026-11-29 |
+| Date | 2026-12-03 |
 
 EV-Zero is a single, statically linked **Go** daemon for the **EO Mini Pro 2** EV charger (Raspberry Pi Zero W).
 It drives the charger's controller board over the on-board RS-485 link. It exposes control **only** through the
@@ -41,6 +41,7 @@ EO Charging.
 | D10 | Wording and conduct | Prominent disclaimer and non-affiliation statements, no claims such as "safe" or "compliant", and a non-commercial project (§15.4). |
 | D11 | Clock trust | Timer mode follows its windows while the clock is **trusted**: an NTP sync was observed on the current boot within the last 7 days, by `CLOCK_BOOTTIME`, and the record survives daemon restarts but not reboots. With an untrusted clock, Timer mode **fails open** after a 5 min boot grace and charges at the board maximum, without the randomised start delay. The Clock Synced entity reports trust (§8.1.1). |
 | D12 | Reboot from HA | A **Restart** button (key 0x1060, as ESPHome's restart button) reboots the Pi, so neither SSH nor the breaker is needed. The daemon stays unprivileged: it creates a request file, and a path-activated helper unit with `SuccessAction=reboot` has systemd reboot cleanly (§8.8). No polkit, no sudo, no setuid. The charge stops first. No "restart service only" button. |
+| D13 | Smart mode and Boost | A fourth mode, **Smart**, supplies power inside dispatch windows that Home Assistant passes on through an ESPHome action: at most 16, saved in the state file, each used once. With no current or future window it is Timer mode; with an untrusted clock it follows D11. A **Boost** switch supplies power now in Timer and Smart; it is never saved and ends by itself (§8.9). |
 
 ### 0.2 Scope
 
@@ -59,18 +60,18 @@ EO Charging.
 1. Reproducible build from this repo with one command on Linux (x86_64 or arm64). The output is a static ARMv6 binary for
    the Pi Zero W, installed on a **clean Raspberry Pi OS Lite (32-bit) image** (Debian 13 trixie base, `armv6l`).
 2. Core functions:
-   - Off / On / Timer modes;
+   - Off / On / Timer / Smart modes and a Boost switch;
    - two daily timers that can cross midnight;
    - live measurements and diagnostics in HA.
 3. Safety first:
    - validate every board reply;
    - fail to 0 A on fault, comms loss, shutdown and crash;
-   - in Timer mode, follow the windows only while the clock is trusted (§8.1.1). With an untrusted clock, fail
+   - in Timer and Smart mode, follow the windows and the dispatch list only while the clock is trusted (§8.1.1). With an untrusted clock, fail
      open and charge after a 5 min boot grace, so a lost clock never leaves the car uncharged.
 4. A small, idiomatic, well-tested codebase. Pure logic is separated from I/O and tested on the host. The
    network-facing parsers are memory-safe and fuzzed.
 5. A full mock mode, so development and CI need no charger.
-6. **Autonomy:** modes and timers run locally on the charger. Charging continues on schedule while Home
+6. **Autonomy:** modes, timers and the dispatch list run locally on the charger. Charging continues on schedule while Home
    Assistant or the network is down.
 
 **Non-goals:**
@@ -203,7 +204,7 @@ ev-zero/
     logx/                 levelled stderr logger plus ring buffer (SubscribeLogs)
     model/                shared types: modes, settings, commands, Snapshot
     eoproto/              PURE: MCU frames, reply validation, record parse, conversions, state names
-    controller/           core.go is PURE (modes, timers, hold-off, safety, energy); runner.go is the goroutine
+    controller/           core.go is PURE (modes, timers, Smart mode, Boost, hold-off, safety, energy); runner.go is the goroutine
     state/                state file and identity file (§8.6, §8.6.1) load/save
     backend/              Backend interface
     backend/hw/           spidev, GPIO chardev v2, SC16IS7xx
@@ -225,7 +226,7 @@ ev-zero/
   tools/                  esphome_client.py (independent interop client)
   tools/image-builder/    build-image.sh, chroot-setup.sh, verify-image.sh: ready-to-flash SD card image
                           (README inside)
-  docs/                   SPEC.md, install.md, limitations.md
+  docs/                   SPEC.md, install.md, limitations.md, dashboard.md, smart-mode.md
   docs/reference/         pinned ESPHome api.proto; test vectors and their generators (read directly by tests)
   .github/workflows/ci.yml
 ```
@@ -1529,6 +1530,7 @@ It is idempotent and runs with `set -euo pipefail`.
    the image builder, the key saved as `out/<image>.noise.key`). If it is not discovered, add it manually under
    ESPHome with the charger's IP address and port 6053.
 2. Use the entities in dashboards, automations and the Energy dashboard, e.g. `sensor.eo_mini_pro_2_total_energy`.
+   Smart mode's set-up, with its automations, is in `docs/smart-mode.md`; the entities it adds are disabled by default (§9.6, Dis column).
 
 ### 12.5 Wi-Fi watchdog and reboot policy
 
@@ -1845,6 +1847,9 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | 17 | **Guarded reboot (level 3), latch and inhibitors.** Timer drop-in `OnUnitInactiveSec=60s`. Turn the access point's SSID off (wlan0 not associated) for 20 min in mode Off, car unplugged. Then repeat with each inhibitor: `--no-wifi-watchdog-reboot`; `WATCHDOG_MIN_UPTIME_SEC=86400` in a test drop-in; the latch still present; mode On; a charge in progress; Timer with a trusted clock and the car plugged in; Smart with a trusted clock and the car plugged in; Boost on. | Without inhibitors: one reboot at check 12, logged with the latch; after it, no second reboot while the SSID is still off; with the SSID back, the latch clears after 15 passing checks. With each inhibitor: "no reboot: <reason>", boot_id unchanged, levels 1, 2 and 2.5 continue. |
 | 18 | **Whole-house power cut, local NTP.** With `--ntp` pointing at the router and mode Timer, cut the power to the charger and the router together; restore both. Time each step. | `ev-zero.service` starts without waiting for the network; Wi-Fi connects with no watchdog action (or one radio-on repair); the identity keeps the same HA device; HA reconnects; `90-ev-zero-timesyncd` nudges `systemd-timesyncd` and Clock Synced turns on within about 15 s of Wi-Fi connecting (once the router's NTP answers); Timer follows its windows from then on. Record the times; if NTP takes over 5 min, note the fail-open start (R12). |
 | 19 | **`--hw-watchdog` paths.** (a) Mode On, car charging: press HA **Restart**. (b) Idle in mode Off: `echo 1 \| sudo tee /proc/sys/kernel/sysrq; echo c \| sudo tee /proc/sysrq-trigger`. (c) Start `make deploy`, then drop the SSH session (kill the client, or turn the workstation's Wi-Fi off) mid-install. | (a) duty 0 first, then a clean reboot, no hardware reset. (b) The Pi resets within ~16 s (`max_hw_heartbeat_ms`) and boots normally. (c) The install finishes (`ev-zero-install` unit, `/root/ev-zero-install.log`), `ev-zero` is active and nothing was reset. |
+| 20 | Smart mode: send a list from Home Assistant, then clear it. | With the list, power starts within 20 s of a window's start and stops within 20 s of its end; with the list cleared the charger follows its timers. |
+| 21 | Boost: switch it on in Smart outside a window; then stop the car taking power, and separately unplug it. | Power within 20 s; Boost turns itself off about 5 min after the car stops taking power, and on unplug. |
+| 22 | Power cut in Smart mode with the car plugged in and Wi-Fi off. | No power for 5 min, then power; with Wi-Fi back, the list or the timers decide again. |
 
 After the tests, a **24-hour soak** in normal use: `make device-check` OK, `systemctl --failed` empty, no watchdog
 level in the journal, RSS within §2.4, `rs485_errors` stable.
@@ -1905,6 +1910,7 @@ inside the image root, never on the build host.
 | R15 | Image builder on a newer base image: its first-boot tooling (user wizard, `userconf.txt`, cloud-init, `systemd-firstboot`, netplan, SSH socket activation and drop-ins, SSH host-key regeneration, `rfkill` defaults, login shell defaults, `early-watchdog` DTB overrides) changes between Raspberry Pi OS releases, and `_latest` moves without notice | The builder sets up the admin user in the image with `/bin/bash` (renaming `pi` and `/etc/subuid`/`/etc/subgid`), enables `getty@tty1.service`, writes passwordless `sudo` when there is no password, disables the user wizard and its SSH banner, disables cloud-init, masks `systemd-firstboot`, disables `systemd-networkd`, enables `NetworkManager-dispatcher.service`, refuses a netplan `wifis:`, pins first-boot presets in `/etc/systemd/system-preset/00-ev-zero.preset`, raises `DefaultDeviceTimeoutSec=5min`, orders `regenerate_ssh_host_keys.service` after `sysinit.target` (`Nice=19`), raises the `systemd-machine-id-commit.service` and `systemd-sysusers.service` start timeouts to 5 min, adds `rfkill.default_state=1` + `zz-ev-zero-rfkill.conf`, enables `ssh.service` (not the socket), writes `00-ev-zero-ssh.conf` and checks it with `sshd -T`, and installs `ev-zero-ssh-hostkeys.service`. It accepts only `bookworm`/`trixie` unless overridden, can pin `BASE_IMAGE_SHA256`, and `verify-image.sh` checks V1–V10. Run `make device-check` and the §13.6 checklist on each new base release. |
 | R16 | What the charger board connects to GPIO14/15 (UART0 TXD/RXD) is unverified; with `disable-bt` the firmware would enable the PL011 UART and a serial console there, transmitting boot and login output into an unknown circuit | Belts-and-braces: `enable_uart=0` whenever Bluetooth is disabled, serial `console=` tokens stripped from `cmdline.txt` (saved in `/usr/local/share/ev-zero/cmdline-serial-console`), `hciuart` drop-in, `--keep-bt` restores the stock state; `device-check.sh` reads the pin functions, `/proc/cmdline`, `cmdline.txt` and active `serial-getty@*` units; commissioning test 11; fall back to `dtparam=uart0=off` if the pins still show ALT0 |
 | R17 | Unbinding and rebinding the brcmfmac SDIO functions (level 2.5) hits a kernel or driver fault (oops, hang, chip not returning) on some kernel | Only after 9 failed checks, or after 6 when level 2 leaves wlan0 neither connected nor associated (§12.5), at most 3 per outage; strict validation of the SDIO functions (never the MMC host); descending unbind, ascending bind; `rebind-pending` marker, exit trap and `restore_pending` rebind; the guarded reboot at check 12 remains the fallback, and `--hw-watchdog` catches a kernel hang; `WATCHDOG_DRIVER_RESET=no` in a drop-in turns it off; commissioning test 16 |
+| R18 | Smart mode relies on Home Assistant and the supplier's integration to deliver the plan; an integration change, a wrong automation or a long outage leaves the charger with a stale or empty list | With no window held Smart is Timer mode (§8.9.2), so a set timer still charges the car; the documented notification reports "no plan"; the list, its count and when it last arrived are entities and `status` lines; an invalid list never replaces a good one |
 
 ---
 
@@ -1941,6 +1947,8 @@ inside the image root, never on the build host.
     - the controller board's watchdog and limits are EO's and are not verified by EV-Zero;
     - tested on one unit; hardware variants may differ;
     - not compliant with the Smart Charge Points Regulations;
+  - `dashboard.md`: the dashboard card and example charts;
+  - `smart-mode.md`: Smart mode and Boost for the user, with the Home Assistant automations (placeholders only, no real ids);
   - `reference/`: the pinned ESPHome proto files with their provenance, and the test vectors with the
     generators that produce them.
 - **`tools/image-builder/README.md`:** host setup (Linux, WSL2, qemu-user-static), the validate-only `-n` run,
