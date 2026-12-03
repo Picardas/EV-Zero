@@ -37,7 +37,7 @@ const (
 	replyTimerOK     = "OK timer updated"
 	replyResetOK     = "OK bridge reset"
 	replyResetFailed = "ERR bridge reset failed"
-	replyMockUsage   = "ERR usage: mock plug|unplug|charge|full|fault|clear|offline|online"
+	replyMockUsage   = "ERR usage: mock plug|unplug|charge|full|fault|clear|offline|online|sync|unsync|clock=<time>|clock=real"
 	errReplyPrefix   = "ERR"
 
 	replyBoostUsage    = "ERR usage: boost on|off"

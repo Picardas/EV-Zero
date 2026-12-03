@@ -11,8 +11,10 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sync"
+	"time"
 
 	"github.com/Picardas/ev-zero/internal/backend"
+	"github.com/Picardas/ev-zero/internal/backend/mock"
 	"github.com/Picardas/ev-zero/internal/config"
 	"github.com/Picardas/ev-zero/internal/controller"
 	"github.com/Picardas/ev-zero/internal/ctrl"
@@ -112,12 +114,28 @@ func runDaemon(ctx context.Context, o daemonOptions) int {
 	if o.mock {
 		rb = mockRebooter{}
 	}
+	var si sysinfo.Info = sysinfo.Host{}
+	var wall func(time.Time) time.Time
+	var mockCtl func(string) error
+	if board != nil { // --mock: a simulated clock too (SPEC §13.3)
+		clk := mock.NewClock(sysinfo.Host{}, o.mockFreshBoot, o.now)
+		si, wall = clk, clk.Wall
+		mockCtl = func(arg string) error {
+			if handled, err := clk.Control(arg); handled {
+				return err
+			}
+			return board.Scenario(arg)
+		}
+	}
 	ctl, err := controller.New(controller.Options{
-		Transport:  tr,
-		SysInfo:    sysinfo.Host{},
-		StatePath:  o.statePath,
-		Rebooter:   rb,
-		OnStopping: func() { _ = sdnotify.Stopping() }, // SPEC §8.7 step 1
+		Transport:    tr,
+		SysInfo:      si,
+		Wall:         wall,
+		Now:          o.now,
+		TickInterval: o.tick,
+		StatePath:    o.statePath,
+		Rebooter:     rb,
+		OnStopping:   func() { _ = sdnotify.Stopping() }, // SPEC §8.7 step 1
 	})
 	if err != nil {
 		logx.Errorf("%v", err)
@@ -144,7 +162,7 @@ func runDaemon(ctx context.Context, o daemonOptions) int {
 	if o.sockPath != "" {
 		copt := ctrl.Options{Path: o.sockPath, Controller: ctl, Version: version.Version, APISessions: srv.Sessions}
 		if board != nil {
-			copt.Mock = board.Scenario
+			copt.Mock = mockCtl
 		}
 		wg.Go(func() {
 			if err := ctrl.Serve(srvCtx, copt); err != nil {

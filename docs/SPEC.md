@@ -207,7 +207,7 @@ ev-zero/
     state/                state file and identity file (§8.6, §8.6.1) load/save
     backend/              Backend interface
     backend/hw/           spidev, GPIO chardev v2, SC16IS7xx
-    backend/mock/         simulated board with scenarios
+    backend/mock/         simulated board with scenarios, and a simulated clock (§13.3)
     sysinfo/              clock sync (adjtimex), CLOCK_BOOTTIME, boot_id, CPU temp, RSSI, MAC (wlan0's
                           permanent address via ETHTOOL_GPERMADDR, "permaddr", §9.7)
     reboot/               reboot request file for ev-zero-reboot.path (§8.8)
@@ -250,7 +250,7 @@ ev-zero/
 ```
 ev-zero <command> [options]
 
-  daemon   [--mock] [--port N] [--key PATH] [--state PATH] [--sock PATH]
+  daemon   [--mock [--mock-fresh-boot]] [--port N] [--key PATH] [--state PATH] [--sock PATH]
            [--spi DEV] [--gpio CHIP] [--pin N] [-v]
   status | off | on | timer | smart | reset    [--sock PATH]
   t1|t2 on|off [HH:MM HH:MM]                   [--sock PATH]
@@ -276,6 +276,9 @@ ev-zero <command> [options]
 | `--gpio` | `/dev/gpiochip0` |
 | `--pin` | 16 |
 | `-v` | Debug logging |
+
+`--mock-fresh-boot` (only with `--mock`) starts the simulated clock as after a boot: unsynced, with a new
+boot id and uptime 0 (§13.3).
 
 Exit codes:
 - 0: OK.
@@ -564,7 +567,7 @@ the clock is **trusted**. The logic is the pure `controller.ClockTrust`, owned b
   - Modes On and Off are unchanged. Off never charges.
 - **No `CLOCK_BOOTTIME`** (non-Linux builds, or a syscall error): trust is the raw adjtimex state, and Timer
   mode never fails open. This is the old behaviour. One WRN is logged. Development and mock builds on macOS
-  therefore never charge in Timer mode.
+  therefore never charge in Timer or Smart mode, unless `mock sync` is used (§13.3).
 - **No boot_id** (unreadable or malformed): WRN at start-up. Trust is still tracked in memory, but no record
   is read or written, so it does not survive a daemon restart.
 - **Persistence and SD-card wear.** While synced the record changes on every tick, but it is written only:
@@ -1182,6 +1185,8 @@ With the `mac=` record present, HA auto-discovers the device and follows IP chan
 | Other `boost` forms | `ERR usage: boost on\|off` |
 | Other `dispatch` forms, including a pair that does not parse | `ERR usage: dispatch clear \| dispatch START/END [START/END ...]` |
 | `mock plug\|unplug\|charge\|full\|fault\|clear\|offline\|online` | **Only with `--mock`**: drives the simulated board |
+| `mock sync\|unsync\|clock=<RFC 3339>\|clock=real` | **Only with `--mock`**: drives the simulated clock (§13.3) |
+| Other `mock` forms | `ERR usage: mock plug\|unplug\|charge\|full\|fault\|clear\|offline\|online\|sync\|unsync\|clock=<time>\|clock=real` |
 | Anything else | `ERR unknown command (try: status, off, on, timer, reset, t1, t2)` |
 
 There is deliberately no reboot command: only the authenticated ESPHome API can reboot (§8.8).
@@ -1724,10 +1729,16 @@ initiator) runs:
   - plug, then charge, with energy accruing;
   - fault, giving an immediate 0;
   - offline, giving loss after 2 ticks and a reset after 5;
-  - SIGTERM while charging, giving a final duty-0 poll.
+  - SIGTERM while charging, giving a final duty-0 poll;
+- the mock clock: `mock sync` and `mock unsync` set what the simulated adjtimex reports; `mock
+  clock=<RFC 3339>` moves the wall clock (intervals are unaffected) and `mock clock=real` moves it back;
+  `daemon --mock --mock-fresh-boot` starts unsynced with a new boot id and uptime 0, so the boot grace and
+  fail-open of §8.1.1 can be exercised. Without these the mock uses the host's clock unchanged. With them:
+  Smart mode following a window, falling back to the timers when it ends, and Boost.
 
 `make interop` runs the same flow with the **independent** Python client in `tools/esphome_client.py`. It shares
-no code with EV-Zero. It never presses a button, because it may be pointed
+no code with EV-Zero. It also checks the action's listing, sends a dispatch list, an invalid one and an empty one,
+and switches Boost. It never presses a button, because it may be pointed
 at a real charger. An optional extra run uses the real
 `aioesphomeapi==46.25.0`, in a venv.
 

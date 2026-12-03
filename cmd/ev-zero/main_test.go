@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,6 +49,7 @@ func TestUsageExitCodes(t *testing.T) {
 		{"version", "x"},
 		{"status", "--sock", ""},
 		{"dispatch", w, w, w, w, w, w},
+		{"daemon", "--mock-fresh-boot"},
 	} {
 		if code, _, stderr := runCLI(t, args...); code != exitUsage || !strings.Contains(stderr, "Usage:") {
 			t.Errorf("%v: code %d, stderr %q", args, code, stderr)
@@ -338,6 +340,121 @@ func TestDaemonMock(t *testing.T) {
 	// --mock never reads or writes the identity file.
 	if _, err := os.Stat(filepath.Join(dir, config.IdentityFileName)); !os.IsNotExist(err) {
 		t.Errorf("identity file under --mock: %v", err)
+	}
+}
+
+// waitStatus polls "status" until it contains want, or fails after d.
+func waitStatus(t *testing.T, sock, want string, d time.Duration) string {
+	t.Helper()
+	var out string
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		out, _, _ = ctrl.Request(sock, "status")
+		if strings.Contains(out, want) {
+			return out
+		}
+	}
+	t.Fatalf("status never contained %q; last:\n%s", want, out)
+	return ""
+}
+
+// testClock is the real clock plus a skew that a test moves forward, so that a daemon test can
+// pass a 15 s hold-off without waiting for it. It is given to daemonOptions.now.
+type testClock struct{ skew atomic.Int64 }
+
+func (c *testClock) now() time.Time          { return time.Now().Add(time.Duration(c.skew.Load())) }
+func (c *testClock) advance(d time.Duration) { c.skew.Add(int64(d)) }
+
+// TestF1_26_DaemonMockSmart drives Smart mode, the safety overrides and Boost through a mock
+// daemon with a simulated clock (SPEC §13.3).
+func TestF1_26_DaemonMockSmart(t *testing.T) {
+	logs := captureLogs(t)
+	dir := t.TempDir()
+	key := writeKey(t, dir, "key", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))+"\n", 0o600)
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	t.Setenv("NOTIFY_SOCKET", "")
+	sock := filepath.Join(dir, "c.sock")
+	clk := &testClock{}
+	o := daemonOptions{
+		hwOptions:     hwOptions{mock: true},
+		listen:        "127.0.0.1:0",
+		keyPath:       key,
+		statePath:     filepath.Join(dir, "state"),
+		sockPath:      sock,
+		mockFreshBoot: true,
+		now:           clk.now,
+		tick:          100 * time.Millisecond,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() { done <- runDaemon(ctx, o) }()
+	waitFor(t, func() bool { return strings.Contains(logs.String(), "EV-Zero daemon started (mode=Off, mock=yes)") })
+	waitFor(t, func() bool { _, err := os.Stat(sock); return err == nil })
+	const lim = 5 * time.Second
+	ok := func(req string) {
+		t.Helper()
+		if reply, isErr, err := ctrl.Request(sock, req); err != nil || isErr || !strings.HasPrefix(reply, "OK") {
+			t.Fatalf("%s: %q %v", req, reply, err)
+		}
+	}
+
+	// (1), (2)
+	waitStatus(t, sock, "clock_synced:       no", lim)
+	if reply, isErr, _ := ctrl.Request(sock, "mock clock=nonsense"); !isErr || !strings.HasPrefix(reply, "ERR bad mock clock") {
+		t.Errorf("mock clock=nonsense: %q", reply)
+	}
+	// (3)
+	for _, req := range []string{"mock sync", "mock clock=2030-01-01T12:00:00Z", "smart",
+		"dispatch 2030-01-01T11:00:00Z/2030-01-01T13:00:00Z", "mock charge"} {
+		ok(req)
+	}
+	for _, want := range []string{"clock_synced:       yes", "mode:               Smart", "smart_plan:         dispatch list",
+		"desired_charging:   yes", "dispatch_1:         2030-01-01T11:00:00Z/2030-01-01T13:00:00Z"} {
+		waitStatus(t, sock, want, lim)
+	}
+	// (4)
+	clk.advance(16 * time.Second)
+	waitStatus(t, sock, "applied_charging:   yes", lim)
+	// (5)
+	ok("mock fault")
+	waitStatus(t, sock, "applied_charging:   no", lim)
+	ok("mock clear")
+	clk.advance(16 * time.Second)
+	waitStatus(t, sock, "applied_charging:   yes", lim)
+	ok("mock offline")
+	waitStatus(t, sock, "controller:         disconnected", 10*time.Second)
+	waitStatus(t, sock, "applied_charging:   no", lim)
+	ok("mock online")
+	waitStatus(t, sock, "controller:         connected", 10*time.Second)
+	// (6)
+	ok("mock clock=2030-01-01T14:00:00Z")
+	for _, want := range []string{"dispatches:         0", "smart_plan:         timer fallback", "desired_charging:   no"} {
+		waitStatus(t, sock, want, lim)
+	}
+	// (7)
+	ok("boost on")
+	waitStatus(t, sock, "boost:              on", lim)
+	waitStatus(t, sock, "desired_charging:   yes", lim)
+	ok("mock unplug")
+	waitStatus(t, sock, "boost:              off", lim)
+	// (8)
+	ok("mock charge")
+	ok("boost on")
+	waitStatus(t, sock, "boost:              on", lim)
+	ok("timer")
+	waitStatus(t, sock, "boost:              off", lim)
+
+	// (9)
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("exit code %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("daemon did not stop")
+	}
+	if n := strings.Count(logs.String(), "shutting down cleanly"); n != 1 {
+		t.Errorf("shutdown logged %d times:\n%s", n, logs.String())
 	}
 }
 

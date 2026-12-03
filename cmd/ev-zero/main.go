@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/Picardas/ev-zero/internal/backend/hw"
 	"github.com/Picardas/ev-zero/internal/config"
@@ -29,7 +30,7 @@ const (
 
 const usageText = `EV-Zero %s: unofficial, local-only controller for the EO Mini Pro 2 (ESPHome native API)
 Usage:
-  ev-zero daemon   [--mock] [--port N] [--key PATH] [--state PATH] [--sock PATH]
+  ev-zero daemon   [--mock [--mock-fresh-boot]] [--port N] [--key PATH] [--state PATH] [--sock PATH]
                    [--spi DEV] [--gpio CHIP] [--pin N] [-v]
   ev-zero status | off | on | timer | smart | reset    [--sock PATH]
   ev-zero t1|t2 on|off [HH:MM HH:MM]                   [--sock PATH]
@@ -224,6 +225,13 @@ type daemonOptions struct {
 	sockPath  string
 	verbose   bool
 	onListen  func(addr string) // test hook: called with the API listener's address
+
+	mockFreshBoot bool // --mock-fresh-boot: the simulated clock starts as after a boot (SPEC §13.3)
+
+	// Test hooks, never set from the command line: the clock and tick interval of the Runner
+	// (controller.Options.Now, TickInterval) and of the mock clock. nil and 0: time.Now, config.Tick.
+	now  func() time.Time
+	tick time.Duration
 }
 
 func parseDaemon(args []string) (daemonOptions, error) {
@@ -235,12 +243,16 @@ func parseDaemon(args []string) (daemonOptions, error) {
 	fs.StringVar(&o.statePath, "state", config.DefaultStatePath, "")
 	fs.StringVar(&o.sockPath, "sock", config.DefaultSockPath, "")
 	fs.BoolVar(&o.verbose, "v", false, "")
+	fs.BoolVar(&o.mockFreshBoot, "mock-fresh-boot", false, "")
 	pos, err := parseInterleaved(fs, args)
 	if err != nil {
 		return o, err
 	}
 	if err := noArgs(pos); err != nil {
 		return o, err
+	}
+	if o.mockFreshBoot && !o.mock {
+		return o, usagef("--mock-fresh-boot needs --mock")
 	}
 	p, err := strconv.Atoi(*port)
 	if err != nil || p < 1 || p > 65535 {
