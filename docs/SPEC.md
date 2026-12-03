@@ -496,19 +496,22 @@ A tick runs every **2000 ms**, and immediately after any accepted command. Each 
    - `clock_synced` (raw): `unix.Adjtimex` with modes 0 reports synced iff `ret != TIME_ERROR` and `STA_UNSYNC`
      is clear. It feeds clock trust (§8.1.1), which gives `clock_trusted` and `fail_open`.
    - local minute-of-day from `time.Now().In(time.Local)` (`/etc/localtime` or `$TZ`).
+   - the wall-clock time of the tick, used only while the clock is trusted: for dispatch windows (§8.9).
    - every 10 s: CPU temperature (`/sys/class/thermal/thermal_zone0/temp` ÷ 1000) and Wi-Fi RSSI (the
      `wlan0` level in `/proc/net/wireless`). Unreadable values become missing.
 2. **Desired state:**
    - Off → 0;
    - On → 1;
-   - Timer → `clock_trusted ? (T1 active || T2 active) : fail_open` (§8.1.1).
+   - Timer → `clock_trusted ? (T1 active || T2 active) : fail_open` (§8.1.1);
+   - Smart → the table in §8.9.2;
+   - Boost on (§8.9.3) → 1 in Timer and Smart.
 3. **Applied state** (`applied`) starts from `desired`:
-   - **Timer hold-off:** in Timer mode, a timer-driven change of `applied` waits until 15 s after the
-     previous change.
+   - **Timer hold-off:** in Timer and Smart mode, a change of `applied` waits until 15 s after the
+     previous change. In Smart mode this covers dispatch starts and ends, and Boost.
    - **Start-up hold-off:** no non-zero duty until 15 s after process start, in any mode. This prevents
      contactor cycling in a crash loop.
-   - **Randomised start delay** (§8.2.1): in Timer mode, a timer-driven start (0 → 1) also waits for that
-     window's random delay.
+   - **Randomised start delay** (§8.2.1): a timer-driven start (0 → 1) in Timer mode or in Smart mode's
+     fallback (§8.9.2) also waits for that window's random delay.
    - **Immediate overrides to 0** with no hold-off: mode Off, mains fault (3/4), comms lost, shutdown, and the
      reboot hold (§8.8).
    - Mode changes take effect on the next tick.
@@ -541,6 +544,7 @@ the clock is **trusted**. The logic is the pure `controller.ClockTrust`, owned b
   file says. A reboot therefore discards trust, which is why the Wi-Fi watchdog does not reboot in Timer mode
   with a trusted clock and a vehicle connected (§12.5).
 - **Untrusted clock in Timer mode:**
+  Smart mode follows the same rule (§8.9.2): where this section says Timer mode, it applies to Smart mode too.
   - **Boot grace.** No charge while `CLOCK_BOOTTIME < 5 min` (`config.ClockUntrustedGrace`). A whole-house
     power cut also reboots the router, which takes 2–3 min. To prevent `systemd-timesyncd` from sitting in
     exponential retry backoff after Wi-Fi comes up (which can otherwise delay the first sync past the 5 min
@@ -607,8 +611,9 @@ This is good practice, mirroring the intent of reg 11 of the Smart Charge Points
 requirement for EV-Zero, and it does not make the charger compliant. The aim is that many households whose timers
 start on round times do not all switch on at the same moment.
 
-- **When it applies.** When `desired` goes 0 → 1 **because of a timer** in Timer mode. That covers a window
-  opening and switching to Timer mode while inside a window, both with a trusted clock (§8.1.1).
+- **When it applies.** When `desired` goes 0 → 1 **because of a timer** in Timer mode or in Smart mode's fallback
+  (§8.9.2). That covers a window opening, switching to Timer mode while inside a window, or Smart mode entering
+  its fallback inside one, both with a trusted clock (§8.1.1).
 - **The delay.** Draw a uniform random value in [0, 600] s, fresh for each such start. Use `math/rand/v2`
   seeded from `crypto/rand`; an injected source is used in tests. `applied` stays 0 until the delay has
   elapsed, and the 15 s hold-offs still apply on top.
@@ -618,6 +623,8 @@ start on round times do not all switch on at the same moment.
   - **Stops.** A window ending, Off, faults and shutdown are never delayed.
   - **Resuming within the same window**, e.g. after comms loss or a restart. The delay is drawn once per window
     start and is not persisted, so a restart inside a window draws a fresh delay.
+  - **Dispatch starts** in Smart mode (§8.9.2): the supplier schedules the start.
+  - **Boost** (§8.9.3), which also cancels a pending delay.
 - **Cancelling.** If the window ends or the mode changes during the delay, the delay is cancelled and nothing
   starts. It is also cancelled if the clock stops being trusted.
 - **Control.** The **Randomised Start Delay** switch (§9.6) turns it on or off. It is persisted as
@@ -821,6 +828,65 @@ happens while charging or in mode On.
 There is deliberately no "restart service only" button. A full reboot covers what it would. Repeated presses
 could hit the start limit (§12.1) and leave the charger without a daemon. The RS-485 case is already covered by
 "Reset RS485 Bridge".
+
+### 8.9 Smart mode and Boost
+
+Smart mode supplies power inside **dispatch windows**: charging slots planned by the energy supplier, which
+Home Assistant passes on (§9.6.2). The charger never fetches them itself.
+
+#### 8.9.1 Dispatch list
+
+- A window is `{start, end}` in Unix seconds UTC with `end > start`, at most 24 h long. The list holds at
+  most **16** windows, sorted by start, then end. Windows may overlap and are not merged.
+- A list arrives through the `set_dispatches` action (§9.6.2) or the control socket (§10). A valid list
+  replaces the held one in one step, between ticks; an empty list clears it. An invalid list is rejected
+  whole, logged at WRN, and the held list is kept.
+- **One-shot.** On every tick with a trusted clock (§8.1.1), windows with `end ≤ now` are dropped. A
+  received list is pruned the same way before it replaces the held one.
+- **Saved only on change.** The state file (§8.6) is written when a received list, after pruning, differs
+  from the held one. Pruning alone does not write: the file may hold ended windows, which are dropped
+  again after a restart. While the clock is not trusted nothing is pruned and the list is not used.
+- The list decides charging **only in Smart mode**.
+- **Dispatches Last Received** is the time a valid list last arrived, changed or not. It is not saved.
+
+#### 8.9.2 Desired state
+
+| Clock | Held list after pruning | `desired` |
+|---|---|---|
+| not trusted | any | `fail_open` (§8.1.1): 0 during the 5 min boot grace, then 1 |
+| trusted | empty | **Fallback:** `T1 active \|\| T2 active`, exactly as Timer mode |
+| trusted | not empty | 1 iff some window has `start ≤ now < end` |
+
+- In fallback, and with an untrusted clock, Smart mode is Timer mode: the same code decides `desired` and
+  the randomised start delay (§8.2.1). A start because a dispatch window opens is never delayed and cancels
+  a pending delay.
+- Entering or leaving fallback takes effect on the next tick. If power is applied and `desired` stays 1,
+  there is no gap and no delay.
+- The Timer hold-off (§8.1) applies in Smart mode to every change of `applied` that is not an immediate
+  override.
+- Each change between "following the list" and "fallback" logs one INF line.
+
+#### 8.9.3 Boost
+
+**Boost** supplies power now, on top of Timer or Smart: while it is on, `desired` is 1.
+
+- **Switching on** is accepted in Timer and Smart, with or without a vehicle, whatever the clock state. In
+  Off and On it is refused and the switch reads off. Switching on while on changes nothing.
+- **No start delay.** Boost draws no randomised delay and cancels a pending one. The 15 s hold-offs and the
+  immediate overrides to 0 apply as always.
+- **Boost ends** when:
+  1. it is switched off;
+  2. `vehicle_connected` falls from 1 to 0 while Boost is on;
+  3. the vehicle has taken power during this Boost and then takes none for **5 minutes**. It takes power
+     on a tick when `charging_active` and, if the record has phase currents, the current is at least
+     1.0 A. The 5 minutes count only ticks where power is applied and the board answers; any other tick
+     restarts them;
+  4. **12 hours** have passed since the first tick after it was switched on;
+  5. the mode changes;
+  6. the daemon stops. Boost is never saved, so it does not resume after a restart or a power cut.
+- When Boost ends, the mode's rules apply from the next tick, subject to the hold-off. Inside a dispatch
+  or timer window power continues with no gap.
+- Each start and end logs one INF line naming the reason.
 
 ---
 
@@ -1562,7 +1628,7 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 | Package | Must cover |
 |---|---|
 | eoproto | Checksums. Every frame in `mcu-frames.json`, including the discover reply. Lowercase-hex rejection, garbage resync, records of length below 66, 66 and 76, non-hex fields, unknown states, amps↔duty for 0..40 A. |
-| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. |
+| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. Smart mode (§8.9): window truth table, fallback equal to Timer tick for tick, no delay on dispatch starts, hold-off, untrusted clock, one-shot windows, list saved only on change, list ignored outside Smart. Boost: each end condition, refusal in Off and On, not saved. |
 | state | Round-trip. Loading `state-file-example.txt`. Invalid fields, truncation, CRLF. Clock record: absent, valid, partial, invalid, floored to seconds, not written without a valid record. |
 | state (identity, §8.6.1) | Format and parse round-trip; CRLF, blank lines and unknown keys ignored; another `version` read with a warning; invalid, multicast and all-zero `wlan_mac` dropped with a warning; atomic 0600 save; a missing file is silent. |
 | sysinfo (MAC) | wlan0's permanent address from `ETHTOOL_GPERMADDR`, else sysfs with `addr_assign_type` 0; a current, randomised address is not reported as permanent; missing interfaces. |

@@ -61,6 +61,8 @@ type Options struct {
 	Now          func() time.Time
 	TickInterval time.Duration
 	Location     *time.Location
+	// Wall maps the tick time to the wall clock; nil: identity. The mock clock sets it (SPEC §13.3).
+	Wall func(now time.Time) time.Time
 }
 
 type request struct {
@@ -78,6 +80,7 @@ type Runner struct {
 	now       func() time.Time
 	every     time.Duration
 	loc       *time.Location
+	wallFn    func(now time.Time) time.Time
 
 	core      *Core
 	trust     *ClockTrust
@@ -119,6 +122,7 @@ func New(opt Options) (*Runner, error) {
 		now:       opt.Now,
 		every:     opt.TickInterval,
 		loc:       opt.Location,
+		wallFn:    opt.Wall,
 		cmds:      make(chan request),
 		done:      make(chan struct{}),
 		subs:      map[int]chan model.Snapshot{},
@@ -137,6 +141,9 @@ func New(opt Options) (*Runner, error) {
 	}
 	if r.loc == nil {
 		r.loc = time.Local
+	}
+	if r.wallFn == nil {
+		r.wallFn = func(now time.Time) time.Time { return now }
 	}
 	rng := opt.Rand
 	if rng == nil {
@@ -399,11 +406,11 @@ func (r *Runner) tickOnce(ctx context.Context, onTick func()) (retick bool) {
 		r.rssi, r.rssiOK = r.si.RSSI()
 	}
 	r.rebootTimeout(ctx, now)
-	lt := now.In(r.loc)
+	lt := r.wallFn(now).In(r.loc)
 	synced := r.si.ClockSynced()
 	bt, btOK := r.si.Boottime()
 	v := r.trust.Observe(lt, synced, bt, btOK)
-	duty := r.core.Plan(Inputs{Now: now, Minute: lt.Hour()*60 + lt.Minute(), ClockTrusted: v.Trusted, FailOpen: v.FailOpen})
+	duty := r.core.Plan(Inputs{Now: now, Minute: lt.Hour()*60 + lt.Minute(), Wall: lt, ClockTrusted: v.Trusted, FailOpen: v.FailOpen})
 	r.flushLogs()
 
 	res := r.transact(ctx, duty)

@@ -312,6 +312,11 @@ type Snapshot struct {
 	CPUTempOK bool
 	RSSIdBm   float64
 	RSSIOK    bool
+
+	Boost              bool
+	SmartFallback      bool  // mode Smart, clock trusted, no window held (SPEC §8.9.2)
+	NextDispatchMinute int   // local minute of day of the earliest held window's start; -1 if none or the clock is not trusted
+	DispatchesReceived int64 // Unix time a valid list last arrived; 0 unknown
 }
 
 // Command is a request to change state. Concrete types are listed below.

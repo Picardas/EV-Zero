@@ -33,6 +33,9 @@ type Inputs struct {
 	Minute       int       // local minute of day, 0..1439, or -1 if unknown
 	ClockTrusted bool      // Minute can be used for the timer windows (SPEC §8.1.1)
 	FailOpen     bool      // untrusted past the boot grace: Timer mode charges regardless of windows
+	// Wall is the wall-clock time of this tick in the local zone; used only if ClockTrusted.
+	// Zero: unknown.
+	Wall time.Time
 }
 
 // PollResult is the outcome of a tick's board transaction (SPEC §8.3).
@@ -92,8 +95,9 @@ type Core struct {
 	everChanged      bool
 	lastChange       time.Time
 	clockTrusted     bool
-	minute           int  // local minute of day from the last Plan
-	hold             bool // reboot pending: duty 0 (SPEC §8.8)
+	minute           int       // local minute of day from the last Plan
+	wall             time.Time // in.Wall of the last Plan if the clock was trusted and Wall was given, else zero
+	hold             bool      // reboot pending: duty 0 (SPEC §8.8)
 
 	prevTimerDesired bool
 	delayPending     bool
@@ -109,6 +113,16 @@ type Core struct {
 	haveMax   bool
 	capLogged uint16
 
+	fallback           bool  // mode Smart, wall clock known, no window held (SPEC §8.9.2)
+	planState          uint8 // 0 none logged, 1 fallback, 2 list
+	listRx             int64 // wall second a valid list last arrived; 0 unknown
+	nextDispatchMinute int
+
+	boost      bool
+	boostSince time.Time // zero until the first Plan after switch-on
+	boostTook  bool
+	boostIdle  time.Time // start of the current no-power run; zero: none
+
 	sessionKWh                float64
 	lastMeas                  time.Time
 	prevVehicle, prevCharging bool
@@ -121,7 +135,7 @@ type Core struct {
 
 // NewCore returns a Core with settings s, started at start. rng drives the randomised start delay.
 func NewCore(s model.Settings, start time.Time, rng *rand.Rand) *Core {
-	return &Core{s: s, rng: rng, started: start, lastSave: start}
+	return &Core{s: s, rng: rng, started: start, lastSave: start, nextDispatchMinute: -1}
 }
 
 func (c *Core) logf(l logx.Level, format string, a ...any) {
@@ -176,25 +190,56 @@ func (c *Core) drawDelay(now time.Time) {
 // Plan runs SPEC §8.1 steps 2–4 and returns the duty to send this tick.
 func (c *Core) Plan(in Inputs) uint16 {
 	c.clockTrusted, c.minute = in.ClockTrusted, in.Minute
+	c.wall = time.Time{}
+	if in.ClockTrusted && !in.Wall.IsZero() {
+		c.wall = in.Wall
+		// One-shot windows (SPEC §8.9.1). Not saved by itself.
+		c.s.Dispatches = c.s.Dispatches.Prune(in.Wall.Unix())
+	}
+	haveWall := !c.wall.IsZero()
 	mode := c.s.Mode
+	timers := TimerActive(c.s.Timers[0], in.Minute) || TimerActive(c.s.Timers[1], in.Minute)
+	c.fallback = false
 	switch mode {
 	case model.ModeOn:
 		c.desired = true
 	case model.ModeTimer:
 		if in.ClockTrusted {
-			c.desired = TimerActive(c.s.Timers[0], in.Minute) || TimerActive(c.s.Timers[1], in.Minute)
+			c.desired = timers
 		} else {
 			c.desired = in.FailOpen // the time of day is unknown: charge rather than miss (SPEC §8.1.1)
 		}
+	case model.ModeSmart:
+		switch {
+		case !haveWall:
+			c.desired = in.FailOpen // as Timer with an untrusted clock (SPEC §8.9.2)
+		case c.s.Dispatches.N == 0:
+			c.fallback, c.desired = true, timers // fallback: exactly Timer (SPEC §8.9.2)
+		default:
+			c.desired = c.s.Dispatches.Active(c.wall.Unix())
+		}
 	default:
 		c.desired = false
+	}
+	c.logPlan(mode, haveWall)
+	c.nextDispatchMinute = -1
+	if haveWall && c.s.Dispatches.N > 0 {
+		t := time.Unix(c.s.Dispatches.W[0].Start, 0).In(c.wall.Location())
+		c.nextDispatchMinute = t.Hour()*60 + t.Minute()
+	}
+
+	boost := c.planBoost(in.Now)
+	if boost {
+		c.desired = true
 	}
 
 	// Randomised start delay: drawn on each timer-window start, cancelled when the window ends,
 	// the mode changes or trust is lost. A fail-open start is a fallback, not a scheduled start,
 	// so it is not delayed. A start only happens if nothing is applied yet, so On -> Timer while
-	// charging is not delayed.
-	timerDesired := mode == model.ModeTimer && c.desired
+	// charging is not delayed. Smart is "timer-like" in fallback and with an untrusted clock; a
+	// dispatch start and Boost are never delayed and cancel a pending delay (SPEC §8.9.2).
+	timerLike := mode == model.ModeTimer || (mode == model.ModeSmart && (c.fallback || !haveWall))
+	timerDesired := timerLike && c.desired && !boost
 	switch {
 	case !timerDesired || !in.ClockTrusted:
 		c.cancelDelay()
@@ -211,7 +256,7 @@ func (c *Core) Plan(in Inputs) uint16 {
 
 	want := c.desired && !c.delayPending
 	// Timer hold-off: anti-flap for timer-driven changes only (SPEC §8.1).
-	if mode == model.ModeTimer && want != c.applied && c.everChanged && in.Now.Sub(c.lastChange) < config.TimerHoldOff {
+	if (mode == model.ModeTimer || mode == model.ModeSmart) && want != c.applied && c.everChanged && in.Now.Sub(c.lastChange) < config.TimerHoldOff {
 		want = c.applied
 	}
 	// Immediate overrides to 0, with no hold-off.
@@ -231,6 +276,48 @@ func (c *Core) Plan(in Inputs) uint16 {
 	return c.duty
 }
 
+// planBoost starts the 12 h clock on the first tick of a Boost, ends it at the limit and reports
+// whether Boost is on (SPEC §8.9.3).
+func (c *Core) planBoost(now time.Time) bool {
+	if !c.boost {
+		return false
+	}
+	if c.boostSince.IsZero() {
+		c.boostSince = now
+	}
+	if now.Sub(c.boostSince) >= config.BoostMax {
+		c.endBoost("12 h limit")
+	}
+	return c.boost
+}
+
+func (c *Core) endBoost(why string) {
+	c.boost, c.boostTook = false, false
+	c.boostSince, c.boostIdle = time.Time{}, time.Time{}
+	c.logf(logx.Info, "Boost ended: %s", why)
+}
+
+// logPlan logs each change between "following the list" and "fallback" (SPEC §8.9.2).
+func (c *Core) logPlan(mode model.Mode, haveWall bool) {
+	var state uint8
+	if mode == model.ModeSmart && haveWall {
+		state = 2
+		if c.fallback {
+			state = 1
+		}
+	}
+	if state == c.planState {
+		return
+	}
+	c.planState = state
+	switch state {
+	case 1:
+		c.logf(logx.Info, "Smart: no dispatch window held; following the timers")
+	case 2:
+		c.logf(logx.Info, "Smart: following the dispatch list (%d held)", c.s.Dispatches.N)
+	}
+}
+
 // Apply runs SPEC §8.1 step 5 with the result of the transaction for the duty Plan returned:
 // comms accounting (§8.4), the cap log, mains-fault halt, measurements and energy (§8.5).
 func (c *Core) Apply(now time.Time, res PollResult) Outcome {
@@ -239,6 +326,7 @@ func (c *Core) Apply(now time.Time, res PollResult) Outcome {
 		c.addr = res.Addr
 	}
 	if res.Err != nil {
+		c.boostIdle = time.Time{}
 		// The board answered with a fault but did not confirm the duty: still halt at once.
 		if res.HaveRecord {
 			c.checkFault(now, res.Record, &out)
@@ -300,6 +388,21 @@ func (c *Core) Apply(now time.Time, res PollResult) Outcome {
 	if c.prevCharging && !charging && c.dirty {
 		out.Save = true
 	}
+	if c.boost {
+		taking := charging && (!rec.Phases() || float64(rec.P1x10)/10 >= config.BoostMinCurrentA)
+		switch {
+		case c.prevVehicle && !vehicle:
+			c.endBoost("vehicle unplugged")
+		case taking:
+			c.boostTook, c.boostIdle = true, time.Time{}
+		case !c.boostTook || !c.applied:
+			c.boostIdle = time.Time{}
+		case c.boostIdle.IsZero():
+			c.boostIdle = now
+		case now.Sub(c.boostIdle) >= config.BoostIdleEnd:
+			c.endBoost("the car stopped taking power")
+		}
+	}
 	c.prevVehicle, c.prevCharging = vehicle, charging
 
 	if c.dirty && now.Sub(c.lastSave) >= config.EnergySaveInterval {
@@ -358,6 +461,10 @@ func (c *Core) Snapshot(now time.Time) model.Snapshot {
 		ControllerConnected: c.connected,
 		SessionKWh:          c.sessionKWh,
 		TotalKWh:            c.s.EnergyTotalKWh,
+		Boost:               c.boost,
+		SmartFallback:       c.fallback,
+		NextDispatchMinute:  c.nextDispatchMinute,
+		DispatchesReceived:  c.listRx,
 	}
 	if !c.connected {
 		return s // measurements are missing (SPEC §8.4, §9.5)
@@ -409,13 +516,45 @@ func (c *Core) Command(cmd model.Command) (changed bool, err error) {
 	before := c.s
 	switch v := cmd.(type) {
 	case model.SetMode:
-		if v.Mode > model.ModeTimer {
+		if v.Mode > model.ModeSmart {
 			return false, fmt.Errorf("%w: mode %d", ErrInvalid, v.Mode)
 		}
 		if v.Mode != c.s.Mode {
 			c.logf(logx.Info, "mode changed: %s -> %s", c.s.Mode, v.Mode)
 			c.s.Mode = v.Mode
 			c.cancelDelay()
+			if c.boost {
+				c.endBoost("mode changed")
+			}
+		}
+	case model.SetDispatches:
+		if !v.List.Valid() {
+			return false, fmt.Errorf("%w: dispatch list", ErrInvalid)
+		}
+		l := v.List
+		c.listRx = 0
+		if !c.wall.IsZero() {
+			l = l.Prune(c.wall.Unix())
+			c.listRx = c.wall.Unix()
+		}
+		if l != c.s.Dispatches {
+			c.s.Dispatches = l
+			if l.N == 0 {
+				c.logf(logx.Info, "dispatch list cleared")
+			} else {
+				c.logf(logx.Info, "dispatch list updated: %d windows held (next %s)", l.N, l.W[0])
+			}
+		}
+	case model.SetBoost:
+		switch {
+		case v.On && c.s.Mode != model.ModeTimer && c.s.Mode != model.ModeSmart:
+			return false, fmt.Errorf("%w: Boost needs mode Timer or Smart", ErrInvalid)
+		case v.On && !c.boost:
+			c.boost, c.boostTook = true, false
+			c.boostSince, c.boostIdle = time.Time{}, time.Time{}
+			c.logf(logx.Info, "Boost on (ends after 12 h, on unplug, or when the car stops taking power)")
+		case !v.On && c.boost:
+			c.endBoost("switched off")
 		}
 	case model.SetTimerEnabled:
 		if err := checkIndex(v.Index); err != nil {

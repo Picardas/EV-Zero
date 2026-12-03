@@ -1353,3 +1353,147 @@ func TestRunnerRebootBoardOffline(t *testing.T) {
 		t.Fatalf("logs:\n%s", g.logs)
 	}
 }
+
+func TestRunnerWallHook(t *testing.T) {
+	const file = "mode=Timer\nt1_enabled=1\nt1_start=180\nt1_end=240\nrandom_start_delay=0\n"
+	duty := func(wall func(time.Time) time.Time) uint16 {
+		g := newRig(t, file, func(o *Options) { o.Wall = wall })
+		g.start()
+		g.clock.Advance(16 * time.Second)
+		g.nudge()
+		g.clock.Advance(2 * time.Second)
+		g.nudge()
+		return g.board.lastDuty()
+	}
+	if d := duty(func(now time.Time) time.Time { return now.Add(3 * time.Hour) }); d != 0x215 {
+		t.Errorf("with the hook: duty %#x", d)
+	}
+	if d := duty(nil); d != 0 {
+		t.Errorf("without the hook: duty %#x", d)
+	}
+}
+
+func TestF1_5_SmartSurvivesRestart(t *testing.T) {
+	w1 := model.Window{Start: t0.Unix() + 36000, End: t0.Unix() + 39600}
+	w2 := model.Window{Start: t0.Unix() + 43200, End: t0.Unix() + 46800}
+	g := newRig(t, "mode=Smart\ndispatch="+w1.String()+"\n")
+	g.start()
+	g.nudge()
+	if s := g.r.Latest().Settings; s.Mode != model.ModeSmart || s.Dispatches.N != 1 || s.Dispatches.W[0] != w1 {
+		t.Fatalf("settings after start: %+v", s)
+	}
+	l2, err := model.NewDispatchList([]model.Window{w2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.do(model.SetDispatches{List: l2})
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	g2 := newRig(t, "", func(o *Options) { o.StatePath = g.path })
+	g2.path = g.path
+	g2.start()
+	g2.nudge()
+	if s := g2.r.Latest().Settings; s.Mode != model.ModeSmart || s.Dispatches != l2 {
+		t.Fatalf("settings after restart: %+v", s)
+	}
+}
+
+func TestF1_6_SmartAfterBoot(t *testing.T) {
+	w := model.Window{Start: t0.Unix() - 3600, End: t0.Unix() + 3600}
+	g := newRig(t, "mode=Smart\ndispatch="+w.String()+"\n")
+	g.host.unsynced.Store(true)
+	g.board.set(func(b *fakeBoard) { b.state = 10 })
+	g.start()
+	g.nudge()
+	if d := g.board.lastDuty(); d != 0 {
+		t.Fatalf("host unsynced, just booted: duty %#x", d)
+	}
+	g.host.advanceBoot(5 * time.Minute)
+	g.clock.Advance(16 * time.Second)
+	g.nudge()
+	g.clock.Advance(2 * time.Second)
+	g.nudge()
+	if d := g.board.lastDuty(); d != 0x215 {
+		t.Fatalf("after the boot grace: duty %#x", d)
+	}
+	g.host.unsynced.Store(false)
+	g.clock.Advance(2 * time.Second)
+	g.nudge()
+	if d := g.board.lastDuty(); d != 0x215 || !g.r.Latest().ClockTrusted {
+		t.Fatalf("synced, in the window: duty %#x, trusted %v", d, g.r.Latest().ClockTrusted)
+	}
+	g.clock.Advance(2 * time.Hour)
+	g.host.advanceBoot(2 * time.Hour)
+	g.nudge()
+	if d := g.board.lastDuty(); d != 0 {
+		t.Fatalf("after the window: duty %#x", d)
+	}
+}
+
+func TestF1_11_ListSavedOnlyOnChange(t *testing.T) {
+	g := newRig(t, "mode=Smart\n")
+	var writes atomic.Int32
+	g.r.saver.write = func(path string, f state.File) error {
+		writes.Add(1)
+		return state.Save(path, f)
+	}
+	g.start()
+	g.nudge()
+	g.r.saver.waitWritten()
+	base := writes.Load()
+	count := func() int32 { g.r.saver.waitWritten(); return writes.Load() - base }
+	l, err := model.NewDispatchList([]model.Window{{Start: t0.Unix() + 600, End: t0.Unix() + 1200}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.do(model.SetDispatches{List: l})
+	if n := count(); n != 1 {
+		t.Fatalf("%d writes for a new list", n)
+	}
+	g.do(model.SetDispatches{List: l})
+	if n := count(); n != 1 {
+		t.Fatalf("%d writes after the same list again", n)
+	}
+	for i := 0; i < 10; i++ {
+		g.clock.Advance(2 * time.Second)
+		g.nudge()
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("%d writes over 10 nudges", n)
+	}
+	g.clock.Advance(time.Hour) // the window ends: a tick prunes it
+	g.nudge()
+	if g.r.Latest().Settings.Dispatches.N != 0 {
+		t.Fatal("window not pruned")
+	}
+	if n := count(); n != 1 {
+		t.Fatalf("%d writes when a tick pruned a window", n)
+	}
+}
+
+func TestF1_14_BoostDoesNotSurviveRestart(t *testing.T) {
+	g := newRig(t, "mode=Timer\n")
+	g.start()
+	g.do(model.SetBoost{On: true})
+	if !g.r.Latest().Boost {
+		t.Fatal("Boost not on")
+	}
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	g2 := newRig(t, "", func(o *Options) { o.StatePath = g.path })
+	g2.path = g.path
+	g2.start()
+	g2.nudge()
+	if g2.r.Latest().Boost {
+		t.Error("Boost survived the restart")
+	}
+	b, err := g2.readState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "boost") {
+		t.Errorf("state file mentions boost:\n%s", b)
+	}
+}
