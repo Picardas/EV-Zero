@@ -38,8 +38,8 @@ MOCK_MAC = "02:00:00:00:00:01"
 PROLOGUE = b"NoiseAPIInit\x00\x00"
 PROTOCOL = b"Noise_NNpsk0_25519_ChaChaPoly_SHA256"
 PROBE_REPLY = b"\x01\x00\x14\x01Encryption required"
-N_ENTITIES = 34
-N_STATEFUL = 32  # every entity but the two buttons
+N_ENTITIES = 39
+N_STATEFUL = 37  # every entity but the two buttons
 # This client never presses a button: it may be pointed at a real charger, and 0x1060 reboots it.
 
 # Message IDs from the ESPHome 2025.7.5 api.proto (looked up independently of EV-Zero).
@@ -47,13 +47,20 @@ HELLO_REQ, HELLO_RESP, CONNECT_REQ, CONNECT_RESP = 1, 2, 3, 4
 DISCONNECT_REQ, DISCONNECT_RESP, PING_REQ, PING_RESP = 5, 6, 7, 8
 DEVICE_INFO_REQ, DEVICE_INFO_RESP, LIST_REQ, LIST_DONE = 9, 10, 11, 19
 SUBSCRIBE_STATES, SUBSCRIBE_LOGS, LOGS_RESP = 20, 28, 29
+LIST_SERVICE, EXECUTE_SERVICE = 41, 42
 SWITCH_CMD, NUMBER_CMD, SELECT_CMD, BUTTON_CMD, TIME_CMD = 33, 51, 54, 62, 105
 LIST_TYPES = {12: "binary_sensor", 16: "sensor", 17: "switch", 18: "text_sensor", 49: "number",
               52: "select", 61: "button", 103: "time"}
 STATE_TYPES = {21, 25, 26, 27, 50, 53, 104}
-WANT_PLATFORMS = {"select": 1, "switch": 3, "time": 4, "number": 1, "button": 2, "text_sensor": 3,
-                  "sensor": 14, "binary_sensor": 6}
+WANT_PLATFORMS = {"select": 1, "switch": 4, "time": 4, "number": 1, "button": 2, "text_sensor": 6,
+                  "sensor": 15, "binary_sensor": 6}
 KEY_CHARGE_MODE, KEY_TIMER2_ENABLED, KEY_TIMER2_START = 0x1001, 0x1020, 0x1021
+KEY_SET_DISPATCHES = 0x5001
+KEY_BOOST = 0x1070
+KEY_NEXT_DISPATCH_START, KEY_DISPATCH_WINDOWS = 0x2010, 0x2012
+# Field number of disabled_by_default in each ListEntities*Response.
+DIS_FIELD = {12: 7, 16: 12, 17: 7, 18: 6, 49: 9, 52: 7, 61: 6, 103: 6}
+WANT_DISABLED = {0x2010, 0x2011, 0x2012, 0x2013}
 
 
 class Failure(Exception):
@@ -338,19 +345,33 @@ def api_flow(host, port, psk, mock, commands):
 
         c.send(LIST_REQ)
         ents, counts = {}, {}
+        services = 0
+        disabled = set()
         while True:
             t, m = c.recv()
             if t == LIST_DONE:
                 break
+            if t == LIST_SERVICE:
+                args = [decode(a) for a in m.get(3, [])]
+                check(g_str(m, 1) == "set_dispatches" and g_fixed32(m, 2) == KEY_SET_DISPATCHES,
+                      "unexpected action %r" % m)
+                check([(g_str(a, 1), g_int(a, 2)) for a in args] == [("starts", 7), ("ends", 7)],
+                      "action arguments %r" % args)
+                services += 1
+                continue
             check(t in LIST_TYPES, "unexpected message %d in ListEntities" % t)
             key, oid, nm = g_fixed32(m, 2), g_str(m, 1), g_str(m, 3)
             check(key not in ents, "duplicate key 0x%X" % key)
             check(oid == snake_case(nm), "object_id %r != snake_case(%r)" % (oid, nm))
             check(4 not in m, "unique_id sent for %s" % oid)
             ents[key] = (LIST_TYPES[t], oid)
+            if g_int(m, DIS_FIELD[t]):
+                disabled.add(key)
             counts[LIST_TYPES[t]] = counts.get(LIST_TYPES[t], 0) + 1
         check(len(ents) == N_ENTITIES, "ListEntities returned %d entities, want %d" % (len(ents), N_ENTITIES))
         check(counts == WANT_PLATFORMS, "platform counts %r" % counts)
+        check(services == 1, "listed %d actions, want 1" % services)
+        check(disabled == WANT_DISABLED, "disabled by default: %r" % sorted(disabled))
         log("ListEntities OK (%d entities)" % len(ents))
 
         c.send(SUBSCRIBE_STATES)
@@ -403,7 +424,29 @@ def command_flow(c):
     check(g_int(wait_state(c, KEY_TIMER2_ENABLED, 26), 2) == 1, "timer 2 not enabled")
     c.send(SWITCH_CMD, f_fixed32(1, KEY_TIMER2_ENABLED) + f_varint(2, 0))
     check(g_int(wait_state(c, KEY_TIMER2_ENABLED, 26), 2) == 0, "timer 2 not disabled")
-    log("commands OK (select, rejected select, time, switch)")
+
+    def dispatches(pairs):
+        starts = b"".join(f_bytes(9, s) for s, _ in pairs)
+        ends = b"".join(f_bytes(9, e) for _, e in pairs)
+        c.send(EXECUTE_SERVICE, f_fixed32(1, KEY_SET_DISPATCHES) + f_bytes(2, starts) + f_bytes(2, ends))
+
+    check(select("Smart") == "Smart", "mode after select Smart")
+    dispatches([("2030-01-02T13:00:00+01:00", "2030-01-02T13:30:00+01:00"),
+                ("2030-01-01T23:30:00+00:00", "2030-01-02T05:30:00Z")])
+    m = wait_state(c, KEY_NEXT_DISPATCH_START, 27)
+    check(g_str(m, 2) == "2030-01-01T23:30:00Z", "next dispatch start %r" % m)
+    check(g_float(wait_state(c, KEY_DISPATCH_WINDOWS, 25), 2) == 2.0, "dispatch windows not 2")
+    dispatches([("2030-01-01T00:00:00Z", "2030-01-01T01:00:00Z")] * 17)  # rejected: nothing changes
+    dispatches([])
+    check(g_int(wait_state(c, KEY_NEXT_DISPATCH_START, 27), 3) == 1, "next dispatch start not missing")
+    check(g_float(wait_state(c, KEY_DISPATCH_WINDOWS, 25), 2) == 0.0, "dispatch windows not 0")
+    c.send(SWITCH_CMD, f_fixed32(1, KEY_BOOST) + f_varint(2, 1))
+    check(g_int(wait_state(c, KEY_BOOST, 26), 2) == 1, "Boost not on in Smart")
+    check(select("Off") == "Off", "mode after select Off")
+    check(g_int(wait_state(c, KEY_BOOST, 26), 2) == 0, "Boost still on after the mode change")
+    c.send(SWITCH_CMD, f_fixed32(1, KEY_BOOST) + f_varint(2, 1))
+    check(g_int(wait_state(c, KEY_BOOST, 26), 2) == 0, "Boost accepted in Off")
+    log("commands OK (select, rejected select, time, switch, Smart mode, set_dispatches, Boost)")
 
 
 def plaintext_probe(host, port):

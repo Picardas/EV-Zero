@@ -72,6 +72,15 @@ func (f *fakeController) Do(ctx context.Context, cmd model.Command) error {
 		st.VoltageCorrection = c.Percent
 	case model.SetRandomStartDelay:
 		st.RandomStartDelay = c.On
+	case model.SetBoost:
+		if c.On && st.Mode != model.ModeTimer && st.Mode != model.ModeSmart {
+			f.mu.Unlock()
+			return errors.New("invalid command: Boost needs mode Timer or Smart")
+		}
+		f.snap.Boost = c.On
+	case model.SetDispatches:
+		st.Dispatches = c.List
+		f.snap.DispatchesReceived = 1
 	case model.ResetBridge:
 		f.mu.Unlock()
 		return errors.New("bridge reset debounced")
@@ -380,7 +389,7 @@ func (c *client) subscribe() map[uint32]proto.Message {
 	c.t.Helper()
 	c.send(&apipb.SubscribeStatesRequest{})
 	got := map[uint32]proto.Message{}
-	for len(got) < 32 {
+	for len(got) < 37 {
 		m := c.must(2 * time.Second)
 		got[stateKey(c.t, m)] = m
 	}

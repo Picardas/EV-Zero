@@ -16,6 +16,7 @@ import (
 
 	"github.com/Picardas/ev-zero/internal/config"
 	"github.com/Picardas/ev-zero/internal/esphome/apipb"
+	"github.com/Picardas/ev-zero/internal/esphome/entities"
 	"github.com/Picardas/ev-zero/internal/esphome/noise"
 	"github.com/Picardas/ev-zero/internal/logx"
 	"github.com/Picardas/ev-zero/internal/model"
@@ -243,4 +244,24 @@ func remoteIP(c net.Conn) netip.Addr {
 		return a.AddrPort().Addr().Unmap()
 	}
 	return netip.Addr{}
+}
+
+// action applies a user-defined action from an authenticated client (SPEC §9.6.2). API 1.10 has no
+// reply; the new state reaches subscribers through the usual pushes.
+func (s *Server) action(ctx context.Context, r *apipb.ExecuteServiceRequest) {
+	cmd, err := entities.DecodeAction(r)
+	switch {
+	case errors.Is(err, entities.ErrUnknownAction):
+		logx.Debugf("ignoring ESPHome action with unknown key 0x%X", r.Key)
+		return
+	case err != nil:
+		logx.Warnf("dispatch list rejected: %v (the list held is kept)", err)
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, s.t.command)
+	err = s.ctl.Do(cctx, cmd)
+	cancel()
+	if err != nil {
+		logx.Infof("Home Assistant command rejected: %v", err)
+	}
 }

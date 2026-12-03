@@ -956,12 +956,14 @@ hand-maintained ID table.
 | C→S | 5 | DisconnectRequest | Reply 6, then close |
 | C→S / S→C | 7 / 8 | Ping | Answer 7 with 8. Send 7 on keepalive (§9.2). Any 8 counts as traffic. |
 | C→S | 9 | DeviceInfoRequest | Reply 10 (§9.7) |
-| C→S | 11 | ListEntitiesRequest | Send 12/16/17/18/49/52/61/103 per §9.6, then 19 |
+| C→S | 11 | ListEntitiesRequest | Send 12/16/17/18/49/52/61/103 per §9.6, then 41 (§9.6.2), then 19 |
 | C→S | 20 | SubscribeStatesRequest | Full snapshot, then on-change pushes (§9.5) |
 | C→S | 28 | SubscribeLogsRequest | Forward log lines at or below the requested level as 29 `{1: level, 3: message}` (there is no field 2), to that session only. On subscribe, first replay the **missed-line buffer** (§11.1), then stream live. |
-| C→S | 33 | SwitchCommandRequest | Timer enable switches |
+| C→S | 33 | SwitchCommandRequest | Timer enable switches, Randomised Start Delay, Boost (§8.9.3) |
+| S→C | 41 | ListEntitiesServicesResponse | Sent once in ListEntities, after the entities: the set_dispatches action (§9.6.2) |
+| C→S | 42 | ExecuteServiceRequest | The set_dispatches action (§9.6.2). No reply. An unknown key is ignored with a DBG log. |
 | C→S | 51 | NumberCommandRequest | Voltage correction: must be finite and within 50..150, else ignored |
-| C→S | 54 | SelectCommandRequest | Exactly `Off`/`On`/`Timer`, else ignored |
+| C→S | 54 | SelectCommandRequest | Exactly `Off`/`On`/`Timer`/`Smart`, else ignored |
 | C→S | 62 | ButtonCommandRequest | 0x1040: bridge reset, debounced to 5 s. 0x1060: reboot (§8.8). No reply; buttons have no state. |
 | C→S | 105 | TimeCommandRequest | hour < 24, minute < 60; seconds stored as 0 |
 | C→S | other | including 34, 36, 38; **never implement 124/125** | DBG "ignoring unknown ESPHome msg type %d", no reply |
@@ -988,53 +990,61 @@ hand-maintained ID table.
   - watchdog_* and hardware_max_current when it is shorter than 66;
   - charging_current and charging_power when it is shorter than 76.
 - **Never missing:** the energy totals, rs485_errors, controller_connected, clock_synced,
-  start_delay_remaining, status and the config entities.
+  start_delay_remaining, status and the config entities, boost and dispatch_windows.
+- **Missing when there is nothing to show:** next_dispatch_start and next_dispatch_end with no window held;
+  dispatches_last_received until a list arrives after a start.
 
 ### 9.6 Entities
 
 The object_id is `snake_case(name)` and is always sent. No `unique_id` is sent, so HA derives
 `<mac>/0/<platform>/<name>`. With friendly name `EO Mini Pro 2`, entity ids become
 `<domain>.eo_mini_pro_2_<object_id>`, prefixed by the area if one is set. In the EC column, 1 is config and 2
-is diagnostic.
+is diagnostic. `yes` in the Dis column means the entity is sent with `disabled_by_default`: Home
+Assistant adds it disabled.
 
-| Key | Platform | Name | object_id | Icon | Unit | device_class | state_class | Dec | EC | Notes |
-|---|---|---|---|---|---|---|---|---|---|---|
-| 0x1001 | select | Charge Mode | charge_mode | mdi:ev-station | | | | | | Options `Off`, `On`, `Timer` |
-| 0x1010 | switch | Timer 1 Enabled | timer_1_enabled | mdi:clock-outline | | | | | 1 | |
-| 0x1011 | time | Timer 1 Start | timer_1_start | mdi:clock-start | | | | | 1 | |
-| 0x1012 | time | Timer 1 End | timer_1_end | mdi:clock-end | | | | | 1 | |
-| 0x1020 | switch | Timer 2 Enabled | timer_2_enabled | mdi:clock-outline | | | | | 1 | |
-| 0x1021 | time | Timer 2 Start | timer_2_start | mdi:clock-start | | | | | 1 | |
-| 0x1022 | time | Timer 2 End | timer_2_end | mdi:clock-end | | | | | 1 | |
-| 0x1030 | number | Mains Voltage Correction | mains_voltage_correction | mdi:sine-wave | % | | | | 1 | min 50, max 150, step 0.1, mode BOX |
-| 0x1040 | button | Reset RS485 Bridge | reset_rs485_bridge | mdi:restart | | restart | | | 2 | |
-| 0x2001 | text_sensor | Charger State | charger_state | mdi:ev-plug-type2 | | | | | | §7.5 names |
-| 0x2002 | sensor | Charging Current | charging_current | | A | current | measurement | 1 | | |
-| 0x2003 | sensor | Mains Voltage | mains_voltage | | V | voltage | measurement | 1 | | |
-| 0x2004 | sensor | Charging Power | charging_power | | kW | power | measurement | 2 | | Power (§8.5) in kW |
-| 0x2005 | sensor | Mains Frequency | mains_frequency | | Hz | frequency | measurement | 0 | | |
-| 0x2006 | sensor | Session Energy | session_energy | | kWh | energy | total | 3 | | |
-| 0x2007 | sensor | Total Energy | total_energy | | kWh | energy | total_increasing | 3 | | For the Energy dashboard |
-| 0x3001 | binary_sensor | Cable Connected | cable_connected | | | plug | | | | |
-| 0x3002 | binary_sensor | Vehicle Connected | vehicle_connected | mdi:car-electric | | connectivity | | | | |
-| 0x3003 | binary_sensor | Charging Active | charging_active | | | battery_charging | | | | |
-| 0x3004 | binary_sensor | Mains Fault | mains_fault | | | problem | | | | |
-| 0x3005 | binary_sensor | Controller Connected | controller_connected | | | connectivity | | | 2 | |
-| 0x3006 | binary_sensor | Clock Synced | clock_synced | mdi:clock-check | | connectivity | | | 2 | Clock **trusted** (§8.1.1) |
-| 0x4001 | sensor | CPU Temperature | cpu_temperature | | °C | temperature | measurement | 1 | 2 | |
-| 0x4002 | sensor | WiFi Signal | wifi_signal | | dBm | signal_strength | measurement | 0 | 2 | |
-| 0x4003 | sensor | RS485 Errors | rs485_errors | mdi:alert-circle-outline | | | total_increasing | 0 | 2 | |
-| 0x4004 | text_sensor | EO Firmware Version | eo_firmware_version | mdi:chip | | | | | 2 | `0x%02X` |
-| 0x4005 | sensor | Pilot Current Limit | pilot_current_limit | mdi:current-ac | A | current | measurement | 1 | 2 | `hub_duty_limit × 0.06` |
-| 0x4006 | sensor | Watchdog Timeout | watchdog_timeout | mdi:timer-sand | | | | 0 | 2 | Raw |
-| 0x4007 | sensor | Watchdog Current | watchdog_current | mdi:shield-alert | | | | 0 | 2 | Raw |
-| 0x4008 | sensor | Hardware Max Current | hardware_max_current | mdi:current-ac | A | current | | 1 | 2 | `max_current_raw × 0.06` |
-| 0x1050 | switch | Randomised Start Delay | randomised_start_delay | mdi:shuffle-variant | | | | | 1 | §8.2.1, default on |
-| 0x4009 | sensor | Start Delay Remaining | start_delay_remaining | mdi:timer-outline | s | duration | measurement | 0 | 2 | 0 when no delay is pending |
-| 0x1060 | button | Restart | restart | mdi:restart | | restart | | | 1 | Reboots the Pi (§8.8), as ESPHome's restart button |
-| 0x2008 | text_sensor | Status | status | mdi:ev-station | | | | | | §9.6.1 |
+| Key | Platform | Name | object_id | Icon | Unit | device_class | state_class | Dec | EC | Dis | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 0x1001 | select | Charge Mode | charge_mode | mdi:ev-station | | | | | | | Options `Off`, `On`, `Timer`, `Smart` |
+| 0x1010 | switch | Timer 1 Enabled | timer_1_enabled | mdi:clock-outline | | | | | 1 | | |
+| 0x1011 | time | Timer 1 Start | timer_1_start | mdi:clock-start | | | | | 1 | | |
+| 0x1012 | time | Timer 1 End | timer_1_end | mdi:clock-end | | | | | 1 | | |
+| 0x1020 | switch | Timer 2 Enabled | timer_2_enabled | mdi:clock-outline | | | | | 1 | | |
+| 0x1021 | time | Timer 2 Start | timer_2_start | mdi:clock-start | | | | | 1 | | |
+| 0x1022 | time | Timer 2 End | timer_2_end | mdi:clock-end | | | | | 1 | | |
+| 0x1030 | number | Mains Voltage Correction | mains_voltage_correction | mdi:sine-wave | % | | | | 1 | | min 50, max 150, step 0.1, mode BOX |
+| 0x1040 | button | Reset RS485 Bridge | reset_rs485_bridge | mdi:restart | | restart | | | 2 | | |
+| 0x2001 | text_sensor | Charger State | charger_state | mdi:ev-plug-type2 | | | | | | | §7.5 names |
+| 0x2002 | sensor | Charging Current | charging_current | | A | current | measurement | 1 | | | |
+| 0x2003 | sensor | Mains Voltage | mains_voltage | | V | voltage | measurement | 1 | | | |
+| 0x2004 | sensor | Charging Power | charging_power | | kW | power | measurement | 2 | | | Power (§8.5) in kW |
+| 0x2005 | sensor | Mains Frequency | mains_frequency | | Hz | frequency | measurement | 0 | | | |
+| 0x2006 | sensor | Session Energy | session_energy | | kWh | energy | total | 3 | | | |
+| 0x2007 | sensor | Total Energy | total_energy | | kWh | energy | total_increasing | 3 | | | For the Energy dashboard |
+| 0x3001 | binary_sensor | Cable Connected | cable_connected | | | plug | | | | | |
+| 0x3002 | binary_sensor | Vehicle Connected | vehicle_connected | mdi:car-electric | | connectivity | | | | | |
+| 0x3003 | binary_sensor | Charging Active | charging_active | | | battery_charging | | | | | |
+| 0x3004 | binary_sensor | Mains Fault | mains_fault | | | problem | | | | | |
+| 0x3005 | binary_sensor | Controller Connected | controller_connected | | | connectivity | | | 2 | | |
+| 0x3006 | binary_sensor | Clock Synced | clock_synced | mdi:clock-check | | connectivity | | | 2 | | Clock **trusted** (§8.1.1) |
+| 0x4001 | sensor | CPU Temperature | cpu_temperature | | °C | temperature | measurement | 1 | 2 | | |
+| 0x4002 | sensor | WiFi Signal | wifi_signal | | dBm | signal_strength | measurement | 0 | 2 | | |
+| 0x4003 | sensor | RS485 Errors | rs485_errors | mdi:alert-circle-outline | | | total_increasing | 0 | 2 | | |
+| 0x4004 | text_sensor | EO Firmware Version | eo_firmware_version | mdi:chip | | | | | 2 | | `0x%02X` |
+| 0x4005 | sensor | Pilot Current Limit | pilot_current_limit | mdi:current-ac | A | current | measurement | 1 | 2 | | `hub_duty_limit × 0.06` |
+| 0x4006 | sensor | Watchdog Timeout | watchdog_timeout | mdi:timer-sand | | | | 0 | 2 | | Raw |
+| 0x4007 | sensor | Watchdog Current | watchdog_current | mdi:shield-alert | | | | 0 | 2 | | Raw |
+| 0x4008 | sensor | Hardware Max Current | hardware_max_current | mdi:current-ac | A | current | | 1 | 2 | | `max_current_raw × 0.06` |
+| 0x1050 | switch | Randomised Start Delay | randomised_start_delay | mdi:shuffle-variant | | | | | 1 | | §8.2.1, default on |
+| 0x4009 | sensor | Start Delay Remaining | start_delay_remaining | mdi:timer-outline | s | duration | measurement | 0 | 2 | | 0 when no delay is pending |
+| 0x1060 | button | Restart | restart | mdi:restart | | restart | | | 1 | | Reboots the Pi (§8.8), as ESPHome's restart button |
+| 0x2008 | text_sensor | Status | status | mdi:ev-station | | | | | | | §9.6.1 |
+| 0x1070 | switch | Boost | boost | mdi:rocket-launch | | | | | | | §8.9.3. Refused in Off and On, where it reads off |
+| 0x2010 | text_sensor | Next Dispatch Start | next_dispatch_start | | | timestamp | | | | yes | Start of the earliest window held, `2026-12-02T23:30:00Z`; missing if none |
+| 0x2011 | text_sensor | Next Dispatch End | next_dispatch_end | | | timestamp | | | | yes | End of that window |
+| 0x2012 | sensor | Dispatch Windows | dispatch_windows | mdi:calendar-clock | | | measurement | 0 | | yes | Windows held, 0–16 |
+| 0x2013 | text_sensor | Dispatches Last Received | dispatches_last_received | | | timestamp | | | 2 | yes | When a valid list last arrived (§8.9.1); missing after a restart |
 
-That is 34 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
+That is 39 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
 
 #### 9.6.1 Status
 
@@ -1045,10 +1055,14 @@ each time a state is pushed, and the first row that applies wins:
 |---|---|
 | controller_connected is 0 | `Controller not answering` |
 | mains_fault | `Mains fault` |
+| charging_active, Boost on | `Charging · Boost` |
+| charging_active, Smart fallback, desired | `Charging · no plan, on timer` |
 | charging_active | `Charging` |
 | vehicle_connected, mode Off | `Plugged in · charging off` |
 | vehicle_connected, randomised start delay pending | `Plugged in · starts within N min` (rounded up, at least 1) |
-| vehicle_connected, Timer, not desired, clock not trusted | `Plugged in · waiting for clock` (the boot grace, §8.1.1) |
+| vehicle_connected, Timer or Smart, not desired, clock not trusted | `Plugged in · waiting for clock` (the boot grace, §8.1.1) |
+| vehicle_connected, Smart, not desired, a window held | `Plugged in · next dispatch HH:MM`: the local time of the earliest window's start |
+| vehicle_connected, Smart fallback, not desired | `Plugged in · no plan · charges from HH:MM`, chosen as for Timer; `Plugged in · no plan · no timers on` if none |
 | vehicle_connected, Timer, not desired | `Plugged in · charges from HH:MM`: the enabled timer that starts soonest from now, across midnight, skipping start == end; `Plugged in · no timers on` if none |
 | vehicle_connected, charger_state 13–14 | `Plugged in · charge complete` |
 | vehicle_connected, current applied | `Plugged in · waiting for car` |
@@ -1058,6 +1072,33 @@ each time a state is pushed, and the first row that applies wins:
 
 Status is never missing, so it can say the board is lost. The current, power and energy are left to their own
 sensors, so Status only changes when the situation does (or each minute of a start delay).
+
+#### 9.6.2 Actions
+
+EV-Zero offers one ESPHome user-defined action. It is listed in ListEntities (message 41) after the
+entities and before ListEntitiesDone, and called with ExecuteServiceRequest (42). API 1.10 has no reply to
+an action call.
+
+| Key | Name | Arguments (in order) | Home Assistant action |
+|---|---|---|---|
+| 0x5001 | `set_dispatches` | `starts`: STRING_ARRAY; `ends`: STRING_ARRAY | `esphome.ev_zero_set_dispatches` |
+
+`starts[i]` and `ends[i]` are the start and end of window i, as RFC 3339 timestamps with a UTC offset
+(`2026-12-02T23:30:00+00:00` or `…Z`; fractional seconds are accepted and dropped). Two empty arrays clear
+the list. A call is checked in this order and rejected whole at the first failure:
+
+1. the key is 0x5001 (otherwise: DBG "ignoring ESPHome action with unknown key 0x%X", nothing else);
+2. there are exactly two arguments, and neither carries a value of another type (a bool, a number, a
+   single string or another kind of array);
+3. `starts` and `ends` have the same length;
+4. at most 16 windows, counted as received;
+5. every timestamp is at most 40 bytes, parses, and is not after `9999-12-31T23:59:59Z`;
+6. every end is after its start;
+7. no window is longer than 24 h.
+
+A rejected call logs WRN "dispatch list rejected: <reason> (the list held is kept)" and changes nothing.
+The reason names the rule and the window number, never the text received. An accepted call is handled as
+in §8.9.1.
 
 ### 9.7 DeviceInfoResponse
 
@@ -1635,7 +1676,7 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 | cmd/ev-zero (MAC, §9.7) | Resolution order permanent → saved → current → eth0 → none; only a permanent address is saved; a changed permanent address logs the WRN and is saved; with no MAC, port 6053 accepts and closes connections until one is found, then serves; the address in use never changes mid-run; `--mock` leaves the identity file alone. |
 | esphome/noise | Deterministic vector byte for byte (injected RNG). Interop with a flynn/noise initiator. Reject bytes. |
 | esphome/server | Each message type. Unknown-field tolerance. Oversize frames. Session and handshake limits. Backoff. Keepalive ping and close, using a fake clock. Log forwarding: level filtering, missed-line buffer (fills only while no subscriber is connected; replay order; timestamp prefix; drop summary; no duplicates across reconnects; byte and line caps). |
-| esphome/entities | 34 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. |
+| esphome/entities | 39 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. The Dis column. The set_dispatches action: listing, decoding, every invalid form of §9.6.2. |
 | esphome/server (reboot) | A Restart press from a Noise client reaches the controller as Reboot naming the client IP, and pushes nothing |
 | controller (reboot, §8.8) | With an injected Rebooter, never a real one: strict order (duty-0 tick sent and logged, then save, then request); repeat presses ignored while pending; request error lifts the hold; 60 s timeout withdraws the request and lifts the hold; never after shutdown has begun; uptime guard; no Rebooter; board offline. The hold forces 0 at once and keeps a pending start delay. |
 | reboot | Request creates a 0600 file, accepts an existing one, does not follow a symlink; Cancel tolerates a missing file |
@@ -1647,6 +1688,7 @@ Fuzz targets:
 - `FuzzReply`: eoproto reply validation and record parsing;
 - `FuzzFrame`: ESPHome frame and Noise layer, before and after the handshake;
 - `FuzzMessage`: dispatch of decrypted protobuf;
+- `FuzzDecodeAction`: the set_dispatches arguments (§9.6.2);
 - `FuzzStateFile`;
 - `FuzzIdentityFile`: the identity file parser (§8.6.1);
 - `FuzzCtrlLine`.
@@ -1657,7 +1699,7 @@ None of them may panic, and none may allocate without bound.
 
 The tests start the daemon in-process with the mock backend on `127.0.0.1:0`. A Go test client (a flynn/noise
 initiator) runs:
-- handshake, Hello, DeviceInfo, ListEntities (all 34 checked), subscribe;
+- handshake, Hello, DeviceInfo, ListEntities (all 39 and the action checked), subscribe;
 - every command, asserting the state pushes and the persisted state;
 - the plaintext probe, a wrong key, an oversize frame, a 4th session;
 - log streaming: subscribe, receive live lines; disconnect, trigger events, reconnect, receive them replayed once;
@@ -1758,7 +1800,7 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | # | Test | Pass if |
 |---|---|---|
 | 1 | `ev-zero probe`, with nothing else using the board | Full 76-char record decoded; values plausible. Pilot duty shows 100 % at idle. |
-| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 34 entities, defaults as in §8.2, RSS within the §2.4 budget |
+| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 39 entities, defaults as in §8.2, RSS within the §2.4 budget |
 | 3 | `ev-zero status` while idle for 10 min | `rs485_errors` stable, no reconnects, no SIGSYS in the journal |
 | 4 | Set mode On with the car plugged in | State 12; `charge_duty` 0x215; about 32 A; power and energy accrue. Switching Off brings the current below 1 A within 10 s. |
 | 5 | `systemctl stop ev-zero` mid-charge | Current below 1 A within 10 s; journal shows "board confirmed duty 0" |

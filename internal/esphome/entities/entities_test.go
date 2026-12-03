@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -38,7 +39,7 @@ func snakeCase(name string) string {
 type specRow struct {
 	key                                                        uint32
 	platform, name, objectID, icon, unit, devClass, stateClass string
-	dec, ec                                                    string
+	dec, ec, dis                                               string
 }
 
 // specTable parses the entity table in SPEC §9.6 straight from docs/SPEC.md.
@@ -58,7 +59,7 @@ func specTable(t *testing.T) []specRow {
 			in = true
 			continue
 		}
-		if in && strings.HasPrefix(l, "### ") {
+		if in && (strings.HasPrefix(l, "### ") || strings.HasPrefix(l, "#### ")) {
 			break
 		}
 		if !in || !strings.HasPrefix(l, "| 0x") {
@@ -73,7 +74,7 @@ func specTable(t *testing.T) []specRow {
 			t.Fatal(err)
 		}
 		rows = append(rows, specRow{key: uint32(k), platform: c[2], name: c[3], objectID: c[4], icon: c[5],
-			unit: c[6], devClass: c[7], stateClass: c[8], dec: c[9], ec: c[10]})
+			unit: c[6], devClass: c[7], stateClass: c[8], dec: c[9], ec: c[10], dis: c[11]})
 	}
 	return rows
 }
@@ -85,8 +86,8 @@ var stateClassNames = map[apipb.SensorStateClass]string{
 // TestTableMatchesSpec checks every attribute against SPEC §9.6 (SPEC §13.1).
 func TestTableMatchesSpec(t *testing.T) {
 	rows := specTable(t)
-	if len(rows) != 34 || len(All()) != 34 {
-		t.Fatalf("spec rows %d, table %d; want 34", len(rows), len(All()))
+	if len(rows) != 39 || len(All()) != 39 {
+		t.Fatalf("spec rows %d, table %d; want 39", len(rows), len(All()))
 	}
 	seen := map[uint32]bool{}
 	for i, r := range rows {
@@ -110,8 +111,12 @@ func TestTableMatchesSpec(t *testing.T) {
 		if e.Platform == Sensor {
 			dec = strconv.Itoa(int(e.Decimals))
 		}
+		dis := ""
+		if e.DisabledByDefault {
+			dis = "yes"
+		}
 		got := specRow{key: e.Key, platform: e.Platform.String(), name: e.Name, objectID: e.ObjectID, icon: e.Icon,
-			unit: e.Unit, devClass: e.DeviceClass, stateClass: stateClassNames[e.StateClass], dec: dec, ec: ec}
+			unit: e.Unit, devClass: e.DeviceClass, stateClass: stateClassNames[e.StateClass], dec: dec, ec: ec, dis: dis}
 		if got != r {
 			t.Errorf("0x%X:\n got %+v\nspec %+v", e.Key, got, r)
 		}
@@ -126,7 +131,7 @@ func TestTableMatchesSpec(t *testing.T) {
 	if n.Min != 50 || n.Max != 150 || n.Step != 0.1 || n.Mode != apipb.NumberMode_NUMBER_MODE_BOX {
 		t.Errorf("number parameters %+v", n)
 	}
-	if o := ByKey(KeyChargeMode).Options; strings.Join(o, ",") != "Off,On,Timer" {
+	if o := ByKey(KeyChargeMode).Options; strings.Join(o, ",") != "Off,On,Timer,Smart" {
 		t.Errorf("select options %q", o)
 	}
 }
@@ -147,6 +152,11 @@ func TestListMessages(t *testing.T) {
 		if r.Get(fd.ByNumber(1)).String() != e.ObjectID || uint32(r.Get(fd.ByNumber(2)).Uint()) != e.Key ||
 			r.Get(fd.ByNumber(3)).String() != e.Name || r.Get(fd.ByNumber(4)).String() != "" {
 			t.Errorf("0x%X: list fields 1-4 wrong: %v", e.Key, m)
+		}
+		if dis := fd.ByName("disabled_by_default"); dis == nil {
+			t.Errorf("0x%X: %T has no disabled_by_default", e.Key, m)
+		} else if r.Get(dis).Bool() != e.DisabledByDefault {
+			t.Errorf("0x%X: disabled_by_default %v, want %v", e.Key, r.Get(dis).Bool(), e.DisabledByDefault)
 		}
 		if _, err := proto.Marshal(m); err != nil {
 			t.Error(err)
@@ -198,6 +208,19 @@ func TestStates(t *testing.T) {
 	if tm.Hour != 23 || tm.Minute != 30 || tm.Second != 0 || tm.MissingState {
 		t.Errorf("time state %v", tm)
 	}
+	// The Smart mode entities (SPEC §9.6).
+	s2 := connected()
+	s2.Boost, s2.DispatchesReceived = true, 1796254200
+	s2.Settings.Dispatches, _ = model.NewDispatchList([]model.Window{{Start: 1796297400, End: 1796319000}, {Start: 1796254200, End: 1796257800}})
+	for k, w := range map[uint32]State{
+		KeyBoost: {Bool: true}, KeyNextDispatchStart: {Text: "2026-12-02T23:30:00Z"},
+		KeyNextDispatchEnd: {Text: "2026-12-03T00:30:00Z"}, KeyDispatchWindows: {Num: 2},
+		KeyDispatchesLastReceived: {Text: "2026-12-02T23:30:00Z"},
+	} {
+		if got := ByKey(k).State(&s2); got != w {
+			t.Errorf("0x%X: %+v, want %+v", k, got, w)
+		}
+	}
 	// The §7.5 predicates: 7 is cable only, 9 adds vehicle, 3 is a mains fault.
 	for _, c := range []struct {
 		st                   uint8
@@ -216,6 +239,7 @@ func TestStates(t *testing.T) {
 
 // TestMissing checks the SPEC §9.5 missing-state rules.
 func TestMissing(t *testing.T) {
+	unset := []uint32{KeyNextDispatchStart, KeyNextDispatchEnd, KeyDispatchesLastReceived}
 	disconnected := []uint32{KeyChargerState, KeyChargingCurrent, KeyMainsVoltage, KeyChargingPower, KeyMainsFrequency,
 		KeyCableConnected, KeyVehicleConnected, KeyChargingActive, KeyMainsFault, KeyFirmwareVersion,
 		KeyPilotCurrentLimit, KeyHardwareMaxCurrent, KeyWatchdogTimeout, KeyWatchdogCurrent}
@@ -223,7 +247,7 @@ func TestMissing(t *testing.T) {
 	short76 := []uint32{KeyChargingCurrent, KeyChargingPower}
 	check := func(name string, s model.Snapshot, miss []uint32) {
 		set := map[uint32]bool{}
-		for _, k := range miss {
+		for _, k := range append(slices.Clone(miss), unset...) {
 			set[k] = true
 		}
 		for i := range All() {
@@ -307,6 +331,7 @@ func TestDecode(t *testing.T) {
 		{"select Timer", &apipb.SelectCommandRequest{Key: KeyChargeMode, State: "Timer"}, model.SetMode{Mode: model.ModeTimer}, KeyChargeMode, nil},
 		{"select lower", &apipb.SelectCommandRequest{Key: KeyChargeMode, State: "on"}, nil, KeyChargeMode, ErrInvalidValue},
 		{"select junk", &apipb.SelectCommandRequest{Key: KeyChargeMode, State: "Off "}, nil, KeyChargeMode, ErrInvalidValue},
+		{"boost on", &apipb.SwitchCommandRequest{Key: KeyBoost, State: true}, model.SetBoost{On: true}, KeyBoost, nil},
 		{"button", &apipb.ButtonCommandRequest{Key: KeyResetBridge}, model.ResetBridge{}, KeyResetBridge, nil},
 		{"restart", &apipb.ButtonCommandRequest{Key: KeyRestart}, model.Reboot{}, KeyRestart, nil},
 		{"button wrong", &apipb.ButtonCommandRequest{Key: KeyTimer1Enabled}, nil, 0, ErrUnknownEntity},
@@ -348,5 +373,32 @@ func TestDecode(t *testing.T) {
 		if _, _, err := Decode(m); err != nil {
 			t.Errorf("0x%X: %v", e.Key, err)
 		}
+	}
+}
+
+func TestF1_17_NewEntities(t *testing.T) {
+	want := map[uint32]Platform{
+		KeyBoost: Switch, KeyNextDispatchStart: TextSensor, KeyNextDispatchEnd: TextSensor,
+		KeyDispatchWindows: Sensor, KeyDispatchesLastReceived: TextSensor,
+	}
+	for k, p := range want {
+		if e := ByKey(k); e == nil || e.Platform != p {
+			t.Errorf("0x%X: %+v, want platform %v", k, e, p)
+		}
+	}
+	dis := map[uint32]bool{KeyNextDispatchStart: true, KeyNextDispatchEnd: true, KeyDispatchWindows: true, KeyDispatchesLastReceived: true}
+	seen := map[uint32]bool{}
+	for i := range All() {
+		e := &All()[i]
+		if e.DisabledByDefault != dis[e.Key] {
+			t.Errorf("0x%X: DisabledByDefault %v", e.Key, e.DisabledByDefault)
+		}
+		if seen[e.Key] {
+			t.Errorf("key 0x%X used twice", e.Key)
+		}
+		seen[e.Key] = true
+	}
+	if ByKey(KeyBoost).DisabledByDefault || ByKey(KeyChargeMode).DisabledByDefault {
+		t.Error("Boost or Charge Mode disabled by default")
 	}
 }

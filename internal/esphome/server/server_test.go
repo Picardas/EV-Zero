@@ -89,10 +89,18 @@ func TestHelloDeviceInfoListEntities(t *testing.T) {
 
 	c.send(&apipb.ListEntitiesRequest{})
 	keys := map[uint32]bool{}
+	actions := 0
 	for {
 		m := c.must(2 * time.Second)
 		if _, ok := m.(*apipb.ListEntitiesDoneResponse); ok {
 			break
+		}
+		if sv, ok := m.(*apipb.ListEntitiesServicesResponse); ok {
+			if !proto.Equal(sv, entities.Actions()[0]) {
+				t.Fatalf("bad action entry %v", sv)
+			}
+			actions++
+			continue
 		}
 		r := m.ProtoReflect()
 		fd := r.Descriptor().Fields()
@@ -103,8 +111,11 @@ func TestHelloDeviceInfoListEntities(t *testing.T) {
 		}
 		keys[key] = true
 	}
-	if len(keys) != 34 {
-		t.Fatalf("listed %d entities, want 34", len(keys))
+	if len(keys) != 39 {
+		t.Fatalf("listed %d entities, want 39", len(keys))
+	}
+	if actions != 1 {
+		t.Fatalf("listed %d actions, want 1", actions)
 	}
 
 	c.send(&apipb.PingRequest{})
@@ -121,7 +132,7 @@ func TestHelloDeviceInfoListEntities(t *testing.T) {
 func TestUnknownAndMalformed(t *testing.T) {
 	e := start(t, nil)
 	c := e.connectHello()
-	for _, typ := range []uint16{34, 36, 38, 124, 125, 2, 999} {
+	for _, typ := range []uint16{34, 36, 38, 41, 124, 125, 2, 999} {
 		c.sendRaw(typ, nil)
 		e.logs.waitLog(t, "ev-zero[DBG]: ignoring unknown ESPHome msg type "+strconv.Itoa(int(typ)))
 	}
@@ -142,8 +153,8 @@ func TestSubscribeAndCommands(t *testing.T) {
 	other := e.connectHello()
 	states := c.subscribe()
 	other.subscribe()
-	if len(states) != 32 {
-		t.Fatalf("%d states, want 32", len(states))
+	if len(states) != 37 {
+		t.Fatalf("%d states, want 37", len(states))
 	}
 	if m := states[entities.KeyChargeMode].(*apipb.SelectStateResponse); m.State != "Off" || m.MissingState {
 		t.Fatalf("charge mode %v", m)
@@ -222,7 +233,7 @@ func TestSubscribeAndCommands(t *testing.T) {
 		t.Fatalf("restart: %v", cmds)
 	}
 	// Subscribing again re-sends everything.
-	if got := c.subscribe(); len(got) != 32 {
+	if got := c.subscribe(); len(got) != 37 {
 		t.Fatal("re-subscribe")
 	}
 }
@@ -609,5 +620,116 @@ func TestSetMAC(t *testing.T) {
 	}
 	if e.srv.id.MAC != mac {
 		t.Errorf("MAC changed to %q", e.srv.id.MAC)
+	}
+}
+
+func execute(key uint32, starts, ends []string) *apipb.ExecuteServiceRequest {
+	return &apipb.ExecuteServiceRequest{Key: key, Args: []*apipb.ExecuteServiceArgument{
+		{StringArray: starts}, {StringArray: ends}}}
+}
+
+func TestF1_7_SetDispatches(t *testing.T) {
+	e := start(t, nil)
+	c := e.connectHello()
+	c.subscribe()
+	starts := []string{"2026-12-03T13:00:00+01:00", "2026-12-02T23:30:00+00:00"}
+	ends := []string{"2026-12-03T13:30:00+01:00", "2026-12-03T00:30:00Z"}
+	e.clock.add(config.SensorMinInterval) // the sensor was pushed on subscribe; let the next push through
+	c.send(execute(entities.KeySetDispatches, starts, ends))
+	list, err := model.NewDispatchList([]model.Window{{Start: 1796299200, End: 1796301000}, {Start: 1796254200, End: 1796257800}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "SetDispatches", func() bool { return len(e.ctl.commands()) == 1 })
+	if cmd := e.ctl.commands()[0]; cmd != (model.SetDispatches{List: list}) {
+		t.Fatalf("controller got %v", cmd)
+	}
+	pushes := func(want ...uint32) map[uint32]proto.Message {
+		got := map[uint32]proto.Message{}
+		for i := 0; i < 10; i++ {
+			m := c.must(2 * time.Second)
+			got[stateKey(t, m)] = m
+			ok := true
+			for _, k := range want {
+				_, have := got[k]
+				ok = ok && have
+			}
+			if ok {
+				return got
+			}
+		}
+		t.Fatalf("pushes %v do not include %v", got, want)
+		return nil
+	}
+	got := pushes(entities.KeyNextDispatchStart, entities.KeyDispatchWindows)
+	if m := got[entities.KeyNextDispatchStart].(*apipb.TextSensorStateResponse); m.State != "2026-12-02T23:30:00Z" || m.MissingState {
+		t.Errorf("next dispatch start %v", m)
+	}
+	if m := got[entities.KeyDispatchWindows].(*apipb.SensorStateResponse); m.State != 2 {
+		t.Errorf("dispatch windows %v", m)
+	}
+	// Two empty arrays clear the list.
+	e.clock.add(config.SensorMinInterval)
+	c.send(execute(entities.KeySetDispatches, nil, nil))
+	waitFor(t, "second SetDispatches", func() bool { return len(e.ctl.commands()) == 2 })
+	if cmd := e.ctl.commands()[1]; cmd != (model.SetDispatches{}) {
+		t.Fatalf("controller got %v", cmd)
+	}
+	got = pushes(entities.KeyNextDispatchStart, entities.KeyDispatchWindows)
+	if m := got[entities.KeyNextDispatchStart].(*apipb.TextSensorStateResponse); !m.MissingState {
+		t.Errorf("next dispatch start after clearing %v", m)
+	}
+	if m := got[entities.KeyDispatchWindows].(*apipb.SensorStateResponse); m.State != 0 {
+		t.Errorf("dispatch windows after clearing %v", m)
+	}
+}
+
+func TestF1_9_SetDispatchesRejected(t *testing.T) {
+	e := start(t, nil)
+	c := e.connectHello()
+	c.subscribe()
+	var s, en []string
+	for i := 0; i < 17; i++ {
+		s = append(s, "2026-12-02T23:30:00Z")
+		en = append(en, "2026-12-03T00:30:00Z")
+	}
+	c.send(execute(entities.KeySetDispatches, s, en))
+	e.logs.waitLog(t, "ev-zero[WRN]: dispatch list rejected: 17 windows, at most 16 (the list held is kept)\n")
+	c.silent(100 * time.Millisecond)
+	c.send(&apipb.PingRequest{})
+	c.expect(&apipb.PingResponse{})
+	c.send(execute(0x5002, nil, nil))
+	e.logs.waitLog(t, "ev-zero[DBG]: ignoring ESPHome action with unknown key 0x5002\n")
+	c.silent(100 * time.Millisecond)
+	if n := len(e.ctl.commands()); n != 0 {
+		t.Fatalf("%d commands reached the controller", n)
+	}
+	if strings.Count(e.logs.String(), "dispatch list rejected") != 1 {
+		t.Errorf("logs:\n%s", e.logs.String())
+	}
+}
+
+func TestF1_16_BoostRefusedIsPushedBack(t *testing.T) {
+	e := start(t, nil)
+	c := e.connectHello()
+	c.subscribe()
+	c.send(&apipb.SwitchCommandRequest{Key: entities.KeyBoost, State: true})
+	if m := c.expect(&apipb.SwitchStateResponse{}).(*apipb.SwitchStateResponse); m.Key != entities.KeyBoost || m.State {
+		t.Fatalf("refused Boost pushed %v", m)
+	}
+	c.send(&apipb.SelectCommandRequest{Key: entities.KeyChargeMode, State: "Timer"})
+	c.expect(&apipb.SelectStateResponse{})
+	c.send(&apipb.SwitchCommandRequest{Key: entities.KeyBoost, State: true})
+	for i := 0; ; i++ {
+		m := c.must(2 * time.Second)
+		if sw, ok := m.(*apipb.SwitchStateResponse); ok && sw.Key == entities.KeyBoost {
+			if !sw.State {
+				t.Fatalf("Boost in Timer pushed %v", sw)
+			}
+			break
+		}
+		if i > 10 {
+			t.Fatal("no Boost push")
+		}
 	}
 }

@@ -22,6 +22,10 @@ func Status(s *model.Snapshot) string {
 		return "Controller not answering"
 	case eoproto.MainsFault(st):
 		return "Mains fault"
+	case eoproto.Charging(st) && s.Boost:
+		return "Charging · Boost"
+	case eoproto.Charging(st) && s.SmartFallback && s.Desired:
+		return "Charging · no plan, on timer"
 	case eoproto.Charging(st):
 		return "Charging"
 	case eoproto.VehicleConnected(st):
@@ -40,8 +44,15 @@ func pluggedIn(s *model.Snapshot) string {
 		return " · charging off"
 	case s.StartDelayPending:
 		return fmt.Sprintf(" · starts within %d min", delayMinutes(s))
-	case mode == model.ModeTimer && !s.Desired && !s.ClockTrusted:
+	case (mode == model.ModeTimer || mode == model.ModeSmart) && !s.Desired && !s.ClockTrusted:
 		return " · waiting for clock" // in the boot grace (SPEC §8.1.1)
+	case mode == model.ModeSmart && !s.Desired && s.Settings.Dispatches.N > 0 && s.NextDispatchMinute >= 0:
+		return fmt.Sprintf(" · next dispatch %02d:%02d", s.NextDispatchMinute/60, s.NextDispatchMinute%60)
+	case mode == model.ModeSmart && !s.Desired && s.SmartFallback:
+		if m, ok := nextStart(s.Settings.Timers, s.Minute); ok {
+			return fmt.Sprintf(" · no plan · charges from %02d:%02d", m/60, m%60)
+		}
+		return " · no plan · no timers on"
 	case mode == model.ModeTimer && !s.Desired:
 		if m, ok := nextStart(s.Settings.Timers, s.Minute); ok {
 			return fmt.Sprintf(" · charges from %02d:%02d", m/60, m%60)

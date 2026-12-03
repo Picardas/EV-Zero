@@ -355,10 +355,11 @@ func (c *session) dispatch(ctx context.Context, typ uint16, body []byte) bool {
 		})
 	case *apipb.ListEntitiesRequest:
 		all := entities.All()
-		msgs := make([]proto.Message, 0, len(all)+1)
+		msgs := make([]proto.Message, 0, len(all)+2)
 		for i := range all {
 			msgs = append(msgs, all[i].ListMessage())
 		}
+		msgs = append(msgs, entities.Actions()...)
 		c.send(append(msgs, &apipb.ListEntitiesDoneResponse{})...)
 	case *apipb.SubscribeStatesRequest:
 		c.subscribeStates()
@@ -367,6 +368,8 @@ func (c *session) dispatch(ctx context.Context, typ uint16, body []byte) bool {
 	case *apipb.SwitchCommandRequest, *apipb.NumberCommandRequest, *apipb.SelectCommandRequest,
 		*apipb.ButtonCommandRequest, *apipb.TimeCommandRequest:
 		c.srv.command(ctx, m, c.ip)
+	case *apipb.ExecuteServiceRequest:
+		c.srv.action(ctx, r)
 	}
 	return false
 }
@@ -379,7 +382,7 @@ func fromClient(m proto.Message) bool {
 		*apipb.PingResponse, *apipb.DeviceInfoRequest, *apipb.ListEntitiesRequest,
 		*apipb.SubscribeStatesRequest, *apipb.SubscribeLogsRequest, *apipb.SwitchCommandRequest,
 		*apipb.NumberCommandRequest, *apipb.SelectCommandRequest, *apipb.ButtonCommandRequest,
-		*apipb.TimeCommandRequest:
+		*apipb.TimeCommandRequest, *apipb.ExecuteServiceRequest:
 		return true
 	}
 	return false
