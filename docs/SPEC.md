@@ -670,7 +670,7 @@ A plain-text `key=value` file, one key per line:
 
 ```
 version=1
-mode=Off|On|Timer
+mode=Off|On|Timer|Smart
 t1_enabled=0|1
 t1_start=<0..1439>
 t1_end=<0..1439>
@@ -680,6 +680,8 @@ t2_end=<0..1439>
 voltage_correction=%.2f        (50..150)
 energy_total_kwh=%.6f          (0..1e9)
 random_start_delay=0|1         (default 1 when absent)
+dispatch=<start>/<end>         (one line per held window, none when the list is empty; times as
+                                2026-12-02T23:30:00Z; §8.9.1)
 clock_sync_boot_id=<uuid>      (optional, §8.1.1; lower-case UUID as in /proc/sys/kernel/random/boot_id)
 clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole seconds, floored)
 ```
@@ -689,12 +691,16 @@ clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole s
   The record is used only if both keys are present and valid. An invalid value logs the usual warning; a lone
   key logs "incomplete clock sync record (ignored)". Flooring to seconds can only make the record look older.
   `version` stays `1`: the keys are additive, and earlier EV-Zero versions ignore them as unknown keys.
+- **Dispatch list.** One `dispatch` line per held window (§8.9.1), written only when the list is not
+  empty. If any line is invalid, or there are more than 16, the whole list is ignored with one warning. A
+  file without the key, such as one from an earlier EV-Zero, loads with an empty list and no warning. An
+  earlier EV-Zero ignores the key, and reads `mode=Smart` as invalid: it starts in Off with a warning.
 
 - Unknown keys are ignored.
 - An invalid value keeps the default and logs a warning.
 - A missing file is silent.
 - **Power-loss safety:** a persisted `On` loads as `Off`, with WRN "power-loss safety: downgraded persisted mode
-  On -> Off on startup". `Timer` persists.
+  On -> Off on startup". `Timer` and `Smart` persist.
 - **Atomic save:** write `<path>.tmp.<pid>` with mode 0600, fsync it, rename it over the old file, then fsync the
   directory. Save immediately on any config change.
 - **Background writes.** While the Runner is running, saves are handed to a single writer goroutine, so neither a

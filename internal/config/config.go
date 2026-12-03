@@ -88,6 +88,19 @@ const (
 	AmpsPerDutyStep      = 0.06
 )
 
+// Smart mode and Boost (SPEC §8.9).
+const (
+	MaxDispatchWindows = 16
+	MaxDispatchLength  = 24 * time.Hour
+	// TimestampMaxLen bounds one RFC 3339 timestamp in a dispatch list, in bytes.
+	TimestampMaxLen = 40
+	BoostMax        = 12 * time.Hour
+	// BoostIdleEnd: Boost ends after the car has taken no power for this long (SPEC §8.9.3).
+	BoostIdleEnd = 5 * time.Minute
+	// BoostMinCurrentA: at or above this current the car is taking power.
+	BoostMinCurrentA = 1.0
+)
+
 // Reboot from Home Assistant (SPEC §8.8).
 const (
 	// RebootTimeout: a request still running after this long has failed; it is withdrawn.

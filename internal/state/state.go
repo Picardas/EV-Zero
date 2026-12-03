@@ -24,7 +24,7 @@ import (
 // PowerLossWarning is the warning Load returns when it downgrades a persisted On (SPEC §8.6).
 const PowerLossWarning = "power-loss safety: downgraded persisted mode On -> Off on startup"
 
-// maxFileBytes bounds the read; a valid file is under 400 bytes (SPEC §3.3 bounded inputs).
+// maxFileBytes bounds the read; a valid file is under 3 KiB (SPEC §3.3 bounded inputs).
 const maxFileBytes = 16 << 10
 
 // Field limits (SPEC §8.6).
@@ -82,6 +82,8 @@ func Parse(data []byte) (File, []string) {
 		bt                  time.Duration
 		haveID, haveBT      bool
 		badClock, seenClock bool
+		dispatch            []model.Window // at most 17: 17 only detects "too many" (SPEC §8.6)
+		dispatchErr         error          // the first failure
 	)
 	for line := range bytes.Lines(data) {
 		key, val, ok := strings.Cut(strings.TrimSpace(string(line)), "=")
@@ -140,6 +142,18 @@ func Parse(data []byte) (File, []string) {
 				continue
 			}
 			s.EnergyTotalKWh = v
+		case "dispatch":
+			if len(dispatch) >= config.MaxDispatchWindows+1 {
+				continue
+			}
+			w, err := model.ParseWindow(val)
+			if err != nil {
+				if dispatchErr == nil {
+					dispatchErr = fmt.Errorf("window %d: %w", len(dispatch)+1, err)
+				}
+				continue
+			}
+			dispatch = append(dispatch, w)
 		case keyBootID:
 			seenClock = true
 			if !model.ValidBootID(val) {
@@ -157,6 +171,20 @@ func Parse(data []byte) (File, []string) {
 				continue
 			}
 			bt, haveBT = time.Duration(n)*time.Second, true
+		}
+	}
+	if dispatchErr != nil || len(dispatch) > 0 {
+		if dispatchErr == nil && len(dispatch) > config.MaxDispatchWindows {
+			dispatchErr = fmt.Errorf("%d or more windows, at most %d", len(dispatch), config.MaxDispatchWindows)
+		}
+		var list model.DispatchList
+		if dispatchErr == nil {
+			list, dispatchErr = model.NewDispatchList(dispatch)
+		}
+		if dispatchErr != nil {
+			warns = append(warns, fmt.Sprintf("state file: invalid dispatch list (ignored): %v", dispatchErr))
+		} else {
+			s.Dispatches = list
 		}
 	}
 	if s.Mode == model.ModeOn {
@@ -207,6 +235,9 @@ func Format(f File) []byte {
 		"voltage_correction=%.2f\nenergy_total_kwh=%.6f\nrandom_start_delay=%d\n",
 		s.Mode, b2i(t1.Enabled), t1.Start, t1.End, b2i(t2.Enabled), t2.Start, t2.End,
 		corr, energy, b2i(s.RandomStartDelay))
+	for _, w := range s.Dispatches.Windows() {
+		b = fmt.Appendf(b, "dispatch=%s\n", w)
+	}
 	if c := f.Clock; model.ValidBootID(c.BootID) && c.Boottime >= 0 && c.Boottime/time.Second <= maxBoottimeS {
 		b = fmt.Appendf(b, "%s=%s\n%s=%d\n", keyBootID, c.BootID, keyBoottimeS, int64(c.Boottime/time.Second))
 	}
