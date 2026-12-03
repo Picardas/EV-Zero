@@ -31,9 +31,11 @@ const usageText = `EV-Zero %s: unofficial, local-only controller for the EO Mini
 Usage:
   ev-zero daemon   [--mock] [--port N] [--key PATH] [--state PATH] [--sock PATH]
                    [--spi DEV] [--gpio CHIP] [--pin N] [-v]
-  ev-zero status | off | on | timer | reset            [--sock PATH]
+  ev-zero status | off | on | timer | smart | reset    [--sock PATH]
   ev-zero t1|t2 on|off [HH:MM HH:MM]                   [--sock PATH]
   ev-zero delay on|off                                 [--sock PATH]
+  ev-zero boost on|off                                 [--sock PATH]
+  ev-zero dispatch clear | START/END [START/END ...]   [--sock PATH]   (RFC 3339 times, SPEC §10)
   ev-zero mock <scenario>                              [--sock PATH]   (daemon run with --mock)
   ev-zero probe        [--mock] [--count N] [-v] [--spi DEV] [--gpio CHIP] [--pin N]
   ev-zero stop-charge  [--spi DEV] [--gpio CHIP] [--pin N]
@@ -47,7 +49,7 @@ Defaults: --port 6053, --key /etc/ev-zero/noise.key ($CREDENTIALS_DIRECTORY/nois
 // clientCommands are relayed verbatim to the control socket (SPEC §10).
 var clientCommands = map[string]bool{
 	"status": true, "off": true, "on": true, "timer": true, "reset": true,
-	"t1": true, "t2": true, "delay": true, "mock": true,
+	"t1": true, "t2": true, "delay": true, "mock": true, "smart": true, "boost": true, "dispatch": true,
 }
 
 func main() {
@@ -85,7 +87,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		var sock string
 		var words []string
 		if sock, words, err = parseClient(rest); err == nil {
-			return runClient(sock, strings.Join(append([]string{cmd}, words...), " "), stdout, stderr)
+			line := strings.Join(append([]string{cmd}, words...), " ")
+			if len(line) < config.CtrlMaxRequest {
+				return runClient(sock, line, stdout, stderr)
+			}
+			err = usagef("request too long (%d bytes, at most 254)", len(line))
 		}
 	case cmd == "probe" || cmd == "stop-charge":
 		var o hwOptions

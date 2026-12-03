@@ -182,7 +182,7 @@ have opt-out flags; the NTP dispatcher hook is always installed):
   - It reboots the Pi only as a last resort: at most once per outage, from the 12th failed check (about 28
     minutes into the outage), and only if Wi-Fi itself is down, meaning not connected **and** not associated
     with your access point. It never reboots while the car is charging, while the mode is **On** (which comes
-    back as Off after a restart), or in Timer mode with a car plugged in and the clock trusted (a reboot loses
+    back as Off after a restart), while **Boost** is on, or in Timer or Smart mode with a car plugged in and the clock trusted (a reboot loses
     clock trust, see [Clock and Timer mode](#clock-and-timer-mode)). If Wi-Fi is up but the router or internet
     is down, a reboot can't help, so it doesn't reboot.
   - The target must be an **IPv4 address**; hostnames are refused. If an older install saved a hostname, an

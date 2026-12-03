@@ -252,9 +252,11 @@ ev-zero <command> [options]
 
   daemon   [--mock] [--port N] [--key PATH] [--state PATH] [--sock PATH]
            [--spi DEV] [--gpio CHIP] [--pin N] [-v]
-  status | off | on | timer | reset            [--sock PATH]
+  status | off | on | timer | smart | reset    [--sock PATH]
   t1|t2 on|off [HH:MM HH:MM]                   [--sock PATH]
   delay on|off                                 [--sock PATH]
+  boost on|off                                 [--sock PATH]
+  dispatch clear | START/END [START/END ...]   [--sock PATH]   # RFC 3339 times (§10)
   mock <scenario>                              [--sock PATH]   # daemon run with --mock (§10)
   probe        [--mock] [--count N] [-v] [--spi DEV] [--gpio CHIP] [--pin N]
                # discover + one duty-0 poll, print record; --count N adds N-1 polls at the tick
@@ -541,7 +543,7 @@ the clock is **trusted**. The logic is the pure `controller.ClockTrust`, owned b
 - **Restarts and reboots.** The record is persisted in the state file (§8.6), so a daemon restart or update
   keeps trust. A record with another boot_id, or with a boottime ahead of the current one, is ignored. After
   any reboot or power cut the clock is therefore untrusted until adjtimex reports synced again, whatever the
-  file says. A reboot therefore discards trust, which is why the Wi-Fi watchdog does not reboot in Timer mode
+  file says. A reboot therefore discards trust, which is why the Wi-Fi watchdog does not reboot in Timer or Smart mode
   with a trusted clock and a vehicle connected (§12.5).
 - **Untrusted clock in Timer mode:**
   Smart mode follows the same rule (§8.9.2): where this section says Timer mode, it applies to Smart mode too.
@@ -814,7 +816,7 @@ reboot.
 - **Once shutdown has begun, the timeout never runs**, so a clean but slow reboot cannot resume charging.
 
 **After the reboot**, nothing is special:
-- the boot_id changes, so the clock is untrusted until NTP syncs (§8.1.1). In Timer mode there is no charge for
+- the boot_id changes, so the clock is untrusted until NTP syncs (§8.1.1). In Timer or Smart mode there is no charge for
   the first 5 min of uptime, then it fails open if NTP is still missing;
 - a timer start inside a window draws a new randomised delay;
 - **a persisted mode On loads as Off** (§8.6), so a reboot during a charge in mode On does not resume it. Set On
@@ -1168,12 +1170,17 @@ With the `mac=` record present, HA auto-discovers the device and follows IP chan
 | Request | Reply |
 |---|---|
 | `status` | Report (below) |
-| `off` / `on` / `timer` | `OK mode=Off` / `OK mode=On` / `OK mode=Timer` |
+| `off` / `on` / `timer` / `smart` | `OK mode=Off` / `OK mode=On` / `OK mode=Timer` / `OK mode=Smart` |
 | `reset` | `OK bridge reset` or `ERR bridge reset failed` |
 | `t1\|t2 on\|off` | `OK timer updated` |
 | `t1\|t2 on HH:MM HH:MM` | Sets the window and enables: `OK timer updated`. A bad time gives `ERR invalid HH:MM`. |
 | Other `t1`/`t2` forms | `ERR usage: t1\|t2 on\|off [HH:MM HH:MM]` |
 | `delay on\|off` | `OK start delay on` / `OK start delay off` |
+| `boost on\|off` | `OK boost on` / `OK boost off`. In Off or On, `boost on` gives `ERR invalid command: Boost needs mode Timer or Smart`. |
+| `dispatch clear` | `OK dispatches cleared` |
+| `dispatch START/END [START/END …]` | Replaces the list (§8.9.1): `OK dispatches set (N held)`, N being the windows held afterwards. `START` and `END` are RFC 3339 with an offset. An invalid list gives `ERR invalid dispatch list: <reason>` with the reasons of §9.6.2 and logs the same WRN. A request line may be at most 254 bytes, which holds 5 windows in the `…Z` form; a `dispatch` line that fills the 255-byte buffer gives `ERR dispatch request too long (at most 254 bytes: 5 windows)` and changes nothing. |
+| Other `boost` forms | `ERR usage: boost on\|off` |
+| Other `dispatch` forms, including a pair that does not parse | `ERR usage: dispatch clear \| dispatch START/END [START/END ...]` |
 | `mock plug\|unplug\|charge\|full\|fault\|clear\|offline\|online` | **Only with `--mock`**: drives the simulated board |
 | Anything else | `ERR unknown command (try: status, off, on, timer, reset, t1, t2)` |
 
@@ -1208,12 +1215,19 @@ cpu_temp:           23.4 C
 wifi_rssi:          -70 dBm
 start_delay:        on (none pending)
 api_sessions:       1
+boost:              off
+smart_plan:         -
+dispatches:         0
+list_received:      -
 ```
 
 - `clock_synced` reports clock **trust** (§8.1.1), not the raw adjtimex state.
 - `clock_last_sync` is the time since the last sync observed on this boot, by `CLOCK_BOOTTIME`. It is shown
   coarsely (`45 s`, `12 min`, `3 h 05 min`, `6 d 23 h`) followed by `ago`, or as `none this boot`. While NTP
   is healthy it reads `0 s ago`.
+- The lines after `api_sessions` are Smart mode's (§8.9): `boost` (`on` or `off`), `smart_plan` (`-`
+  outside Smart mode; otherwise `waiting for clock`, `timer fallback` or `dispatch list`), the number of
+  windows held, when a valid list last arrived, and one `dispatch_N` line per window as `START/END`.
 
 ---
 
@@ -1482,8 +1496,8 @@ covers:
    Raspberry Pi OS Trixie, disarmed on Bookworm). `dtparam=watchdog=on` (when present on Bookworm) may stay:
    the hardware watchdog is armed only while something opens it.
 6. **Optional `--ntp SERVER`:** write `/etc/systemd/timesyncd.conf.d/99-ev-zero.conf` with `NTP=SERVER`, for
-   chargers firewalled from the internet (see `docs/install.md` §4). Timer mode follows its windows only with a
-   trusted clock, which needs an NTP sync on each boot (§8.1.1).
+   chargers firewalled from the internet (see `docs/install.md` §4). Timer mode follows its windows, and Smart mode its
+   dispatch list, only with a trusted clock, which needs an NTP sync on each boot (§8.1.1).
 7. **Optional `--persistent-logs`:** write `/etc/systemd/journald.conf.d/90-ev-zero-logs.conf` with
    `Storage=persistent`, `SystemMaxUse=32M` and `SystemMaxFileSize=4M`, then restart journald.
    - Logs then survive reboots and power cuts, capped at 32 MB, with the oldest deleted automatically.
@@ -1566,7 +1580,7 @@ defaults one check every 2 min plus the run time):
   first (`mmcN:xxxx:2`, then `:1`), wait 2 s, bind them again lowest first, wait up to 20 s for wlan0, turn
   power saving off, set `autoconnect yes` and reconnect. It **always runs when due**: even while `iw` reports
   wlan0 associated (a wedged chip can stay associated while frames stop flowing), while a reboot is inhibited
-  (charging, mode On, trusted Timer), and with `WATCHDOG_ALLOW_REBOOT=no`. At most
+  (charging, mode On, Boost, trusted Timer or Smart), and with `WATCHDOG_ALLOW_REBOOT=no`. At most
   `WATCHDOG_DRIVER_RESET_MAX=3` resets per outage. Each function is validated before it is touched:
   `device/subsystem` must be `bus/sdio`, `device/driver` must be `drivers/brcmfmac`, and the name must match
   `^mmc[0-9]+:[0-9a-f]{4}:[0-9]$`, so the MMC host controller is never unbound. Without a brcmfmac SDIO chip (a
@@ -1581,8 +1595,8 @@ defaults one check every 2 min plus the run time):
      access point (`wifi_associated`: `iw dev wlan0 link` shows `Connected to <bssid>` and `signal: <n> dBm`,
      sampled up to 4 times, 2 s apart). If either holds, the radio works and the fault is upstream (router or
      ISP), so a reboot cannot fix it. This guard only gates the reboot; it never skips level 2.5;
-  5. `ev-zero status` reports none of: `applied_charging: yes`; `mode: On`; `mode: Timer` with
-     `clock_synced: yes` and `charger_state` 9–16 or 18 (vehicle connected). `charger_state: -` means the board
+  5. `ev-zero status` reports none of: `applied_charging: yes`; `mode: On`; `boost: on`; `mode: Timer` or
+     `mode: Smart` with `clock_synced: yes` and `charger_state` 9–16 or 18 (vehicle connected). `charger_state: -` means the board
      is not connected and the vehicle is unknown, so it gives no vehicle inhibitor. If `ev-zero status` times
      out (5 s), or succeeds but `mode` can't be parsed, the reboot is inhibited. If it fails while
      `ev-zero.service` is `active`, `activating`, `deactivating`, `reloading` or `refreshing` (a restart window),
@@ -1591,10 +1605,12 @@ defaults one check every 2 min plus the run time):
 
   Otherwise the reason is logged ("no reboot: …") and levels 1, 2 and 2.5 continue on their schedule.
 
-The status lines are matched with anchored patterns (`^mode:[[:space:]]+(Off|On|Timer)$`,
+The status lines are matched with anchored patterns (`^mode:[[:space:]]+(Off|On|Timer|Smart)$`,
 `^applied_charging:[[:space:]]+(yes|no)$`, `^clock_synced:[[:space:]]+(yes|no)$`,
-`^api_sessions:[[:space:]]+([0-9]{1,6})$`, `^charger_state:[[:space:]]+([0-9]{1,3})[[:space:]]`), and
-`internal/ctrl/status_test.go` pins them against the real status output.
+`^api_sessions:[[:space:]]+([0-9]{1,6})$`, `^charger_state:[[:space:]]+([0-9]{1,3})[[:space:]]`,
+`^boost:[[:space:]]+(on|off)$`), and
+`internal/ctrl/status_test.go` pins them against the real status output. A status without a `boost` line
+reads as off.
 
 **The radio and the driver are never left off.**
 - Every run takes `/run/ev-zero-wifi-watchdog/lock` (`flock -n`); a second run exits at once.
@@ -1623,7 +1639,7 @@ during the current outage. `--no-wifi-watchdog` and `--uninstall` remove the dir
 
 **Why not reboot more readily.** A reboot stops the charge (§8.7), turns a persisted mode On into Off (§8.6),
 and discards clock trust (§8.1.1). During an outage NTP is usually unreachable too, so the rebooted Pi stays
-untrusted and Timer mode fails open after 5 min, while a Pi left running stays trusted for up to 7 days. The
+untrusted and Timer and Smart mode fail open after 5 min, while a Pi left running stays trusted for up to 7 days. The
 driver reset recovers the known brcmfmac wedge without any of that, so it comes first. There is deliberately no
 clock- or NTP-triggered reboot.
 
@@ -1680,7 +1696,7 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 | esphome/server (reboot) | A Restart press from a Noise client reaches the controller as Reboot naming the client IP, and pushes nothing |
 | controller (reboot, §8.8) | With an injected Rebooter, never a real one: strict order (duty-0 tick sent and logged, then save, then request); repeat presses ignored while pending; request error lifts the hold; 60 s timeout withdraws the request and lifts the hold; never after shutdown has begun; uptime guard; no Rebooter; board offline. The hold forces 0 at once and keeps a pending start delay. |
 | reboot | Request creates a 0600 file, accepts an existing one, does not follow a symlink; Cancel tolerates a missing file |
-| ctrl | Every request and reply in `ctrl-socket-transcript.txt`. CLI exit codes. `reboot` is an unknown command. |
+| ctrl | Every request and reply in `ctrl-socket-transcript.txt`. CLI exit codes. `reboot` is an unknown command. Smart, Boost and dispatch requests; `status` prints the list. |
 
 ### 13.2 Fuzzing (`make fuzz`, run in CI for a short time)
 
@@ -1721,7 +1737,7 @@ at a real charger. An optional extra run uses the real
   `timeout`, `ev-zero` and a fake `/sys`: the 3/6/9/12 schedule, the level 1 profile choice and its
   `device connect` fallback, the level 2 escalation to the driver reset (and when it must not happen), the
   level 2.5 SDIO validation and
-  unbind/bind order and its per-outage cap, the association guard, each reboot inhibitor and the restart-window
+  unbind/bind order and its per-outage cap, the association guard, each reboot inhibitor (including Smart and Boost) and the restart-window
   retry, the latch, the markers, exit traps and `restore_pending`, `nm_hung`, the run budget, the lock and the
   IPv4-only target. `--dropin FILE` also runs a rendered `10-ev-zero.conf` through the hard-outage scenario
   (the image builder uses it).
@@ -1815,7 +1831,7 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | 14 | **Gateway-only outage (35 min).** HA integration disabled. Keep the access point up but make the gateway unreachable (unplug the router's LAN uplink from the AP, or block the charger at the router) for 35 min. | Level 1 at check 3, level 2 at 6, the driver reset at 9 (although associated), then the cycle repeats; from check 12 "no reboot: … associated" (or "connected"); boot_id unchanged. After the gateway returns, the next check passes and the counter clears. |
 | 15 | **The radio is never left off.** HA disabled; test drop-ins `Environment=WATCHDOG_TARGET=<an unused address on the charger's own subnet>` (on-link, so neither ping nor ARP answers; an off-subnet address would pass on the gateway's ARP entry) and `OnUnitInactiveSec=60s`. At level 2 (check 6), during its 5 s radio-off window, run `sudo systemctl stop ev-zero-wifi-watchdog.service`. Repeat, and this time cut the Pi's power during the window; power it up. | Stop: the radio is back on within seconds, the `radio-off` marker is gone, the unit is not failed (exit 143 counts as success). Power cut: Wi-Fi is back at the latest at the first failed check after boot (about 3–4 min), via the radio-on repair; no marker survives the reboot. |
 | 16 | **Wedged brcmfmac SDIO self-restart (§12.5 level 2.5, R17).** Safety net running; test drop-ins as in 15. Let it reach check 9, in mode Off, then again in mode On with the car charging. | The journal shows the unbind of `mmcN:xxxx:2` then `:1`, the bind of `:1` then `:2`, wlan0 back within 20 s and reconnected; HA reconnects. In mode On the charge continues (`applied_charging: yes`, current unchanged) and nothing reboots. No `Oops`, `WARNING` or `brcmf_` errors in `dmesg`. At most 3 resets in the outage; no reboot before check 12. |
-| 17 | **Guarded reboot (level 3), latch and inhibitors.** Timer drop-in `OnUnitInactiveSec=60s`. Turn the access point's SSID off (wlan0 not associated) for 20 min in mode Off, car unplugged. Then repeat with each inhibitor: `--no-wifi-watchdog-reboot`; `WATCHDOG_MIN_UPTIME_SEC=86400` in a test drop-in; the latch still present; mode On; a charge in progress; Timer with a trusted clock and the car plugged in. | Without inhibitors: one reboot at check 12, logged with the latch; after it, no second reboot while the SSID is still off; with the SSID back, the latch clears after 15 passing checks. With each inhibitor: "no reboot: <reason>", boot_id unchanged, levels 1, 2 and 2.5 continue. |
+| 17 | **Guarded reboot (level 3), latch and inhibitors.** Timer drop-in `OnUnitInactiveSec=60s`. Turn the access point's SSID off (wlan0 not associated) for 20 min in mode Off, car unplugged. Then repeat with each inhibitor: `--no-wifi-watchdog-reboot`; `WATCHDOG_MIN_UPTIME_SEC=86400` in a test drop-in; the latch still present; mode On; a charge in progress; Timer with a trusted clock and the car plugged in; Smart with a trusted clock and the car plugged in; Boost on. | Without inhibitors: one reboot at check 12, logged with the latch; after it, no second reboot while the SSID is still off; with the SSID back, the latch clears after 15 passing checks. With each inhibitor: "no reboot: <reason>", boot_id unchanged, levels 1, 2 and 2.5 continue. |
 | 18 | **Whole-house power cut, local NTP.** With `--ntp` pointing at the router and mode Timer, cut the power to the charger and the router together; restore both. Time each step. | `ev-zero.service` starts without waiting for the network; Wi-Fi connects with no watchdog action (or one radio-on repair); the identity keeps the same HA device; HA reconnects; `90-ev-zero-timesyncd` nudges `systemd-timesyncd` and Clock Synced turns on within about 15 s of Wi-Fi connecting (once the router's NTP answers); Timer follows its windows from then on. Record the times; if NTP takes over 5 min, note the fail-open start (R12). |
 | 19 | **`--hw-watchdog` paths.** (a) Mode On, car charging: press HA **Restart**. (b) Idle in mode Off: `echo 1 \| sudo tee /proc/sys/kernel/sysrq; echo c \| sudo tee /proc/sysrq-trigger`. (c) Start `make deploy`, then drop the SSH session (kill the client, or turn the workstation's Wi-Fi off) mid-install. | (a) duty 0 first, then a clean reboot, no hardware reset. (b) The Pi resets within ~16 s (`max_hw_heartbeat_ms`) and boots normally. (c) The install finishes (`ev-zero-install` unit, `/root/ev-zero-install.log`), `ev-zero` is active and nothing was reset. |
 

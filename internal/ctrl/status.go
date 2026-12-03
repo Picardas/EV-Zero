@@ -103,7 +103,36 @@ func Status(s model.Snapshot, version string, apiSessions int) string {
 		line("start_delay", "on (none pending)")
 	}
 	line("api_sessions", "%d", apiSessions)
+	line("boost", "%s", onOff(s.Boost))
+	plan := missing
+	if s.Settings.Mode == model.ModeSmart {
+		switch {
+		case !s.ClockTrusted:
+			plan = "waiting for clock"
+		case s.SmartFallback:
+			plan = "timer fallback"
+		default:
+			plan = "dispatch list"
+		}
+	}
+	line("smart_plan", "%s", plan)
+	line("dispatches", "%d", s.Settings.Dispatches.N)
+	if s.DispatchesReceived == 0 {
+		line("list_received", "%s", missing)
+	} else {
+		line("list_received", "%s", model.FormatTime(s.DispatchesReceived))
+	}
+	for i, w := range s.Settings.Dispatches.Windows() {
+		line(fmt.Sprintf("dispatch_%d", i+1), "%s", w)
+	}
 	return b.String()
+}
+
+func onOff(v bool) string {
+	if v {
+		return "on"
+	}
+	return "off"
 }
 
 // age renders d coarsely: "45 s", "12 min", "3 h 05 min", "6 d 23 h".

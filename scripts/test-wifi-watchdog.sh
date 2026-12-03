@@ -218,14 +218,15 @@ exit "$rc"
 EOF
 chmod +x "$STUB"/*
 
-# status MODE APPLIED CLOCK STATE SESSIONS writes a fixture in the real 20-column format.
-# STATE "-" is a disconnected board.
+# status MODE APPLIED CLOCK STATE SESSIONS [BOOST] writes a fixture in the real 20-column format.
+# STATE "-" is a disconnected board. BOOST is on, off (default) or none (no boost line: an older daemon).
 status() {
 	local st
 	if [[ $4 == - ]]; then st="-"; else st="$4 (state)"; fi
 	{
 		printf '%-20s%s\n' "version:" "0.1.0" "mode:" "$1" "desired_charging:" "$2" "applied_charging:" "$2" \
 			"clock_synced:" "$3" "clock_last_sync:" "12 s ago" "charger_state:" "$st" "api_sessions:" "$5"
+		[[ ${6:-off} == none ]] || printf '%-20s%s\n' "boost:" "${6:-off}"
 	} >"$CTL/status"
 }
 
@@ -577,6 +578,29 @@ for c in "Timer no yes -" "Timer no no 10" "Timer no yes 6" "Off no yes 10"; do
 	read -r m a k s <<<"$c"
 	fresh "8 allow $m/$a/$k/$s"
 	status "$m" "$a" "$k" "$s" 0
+	run 12
+	has last "systemctl reboot"
+done
+
+# 8c. Smart is treated as Timer, and an active Boost as On (SPEC §12.5).
+for c in "Smart yes yes 12 off charging" "Smart no yes 10 off vehicle" "Smart no yes 18 off vehicle" \
+	"Timer no no 10 on boost" "Smart no no 6 on boost"; do
+	read -r m a k s b why <<<"$c"
+	fresh "8c inhibit $m/$a/$k/$s/$b"
+	status "$m" "$a" "$k" "$s" 0 "$b"
+	run 12
+	hasnt all "systemctl reboot"
+	case $why in
+	charging) has out "no reboot: a charge is in progress" ;;
+	vehicle) has out "no reboot: Smart mode with a trusted clock and a vehicle connected" ;;
+	boost) has out "no reboot: Boost is on" ;;
+	esac
+done
+for c in "Smart no yes - off" "Smart no no 10 off" "Smart no yes 6 off" "Timer no no 10 none" \
+	"Smart no no 10 none"; do
+	read -r m a k s b <<<"$c"
+	fresh "8c allow $m/$a/$k/$s/$b"
+	status "$m" "$a" "$k" "$s" 0 "$b"
 	run 12
 	has last "systemctl reboot"
 done

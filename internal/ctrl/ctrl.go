@@ -31,15 +31,19 @@ type Options struct {
 
 // Fixed replies (SPEC §10).
 const (
-	replyUnknown      = "ERR unknown command (try: status, off, on, timer, reset, t1, t2)"
-	replyTimerUsage   = "ERR usage: t1|t2 on|off [HH:MM HH:MM]"
-	replyInvalidTime  = "ERR invalid HH:MM"
-	replyTimerOK      = "OK timer updated"
-	replyResetOK      = "OK bridge reset"
-	replyResetFailed  = "ERR bridge reset failed"
-	replyMockUsage    = "ERR usage: mock plug|unplug|charge|full|fault|clear|offline|online"
-	errReplyPrefix    = "ERR"
-	unknownCmdLogSize = 32
+	replyUnknown     = "ERR unknown command (try: status, off, on, timer, reset, t1, t2)"
+	replyTimerUsage  = "ERR usage: t1|t2 on|off [HH:MM HH:MM]"
+	replyInvalidTime = "ERR invalid HH:MM"
+	replyTimerOK     = "OK timer updated"
+	replyResetOK     = "OK bridge reset"
+	replyResetFailed = "ERR bridge reset failed"
+	replyMockUsage   = "ERR usage: mock plug|unplug|charge|full|fault|clear|offline|online"
+	errReplyPrefix   = "ERR"
+
+	replyBoostUsage    = "ERR usage: boost on|off"
+	replyDispatchUsage = "ERR usage: dispatch clear | dispatch START/END [START/END ...]"
+	replyDispatchLong  = "ERR dispatch request too long (at most 254 bytes: 5 windows)"
+	unknownCmdLogSize  = 32
 )
 
 // Serve listens on opt.Path until ctx is cancelled, then removes the socket.
@@ -140,8 +144,8 @@ func Handle(ctx context.Context, opt Options, line string) string {
 			n = opt.APISessions()
 		}
 		return Status(opt.Controller.Latest(), opt.Version, n)
-	case "off", "on", "timer":
-		m := map[string]model.Mode{"off": model.ModeOff, "on": model.ModeOn, "timer": model.ModeTimer}[line]
+	case "off", "on", "timer", "smart":
+		m := map[string]model.Mode{"off": model.ModeOff, "on": model.ModeOn, "timer": model.ModeTimer, "smart": model.ModeSmart}[line]
 		if err := do(ctx, opt, model.SetMode{Mode: m}); err != nil {
 			return errReply(err)
 		}
@@ -152,6 +156,11 @@ func Handle(ctx context.Context, opt Options, line string) string {
 			return replyResetFailed
 		}
 		return replyResetOK
+	case "boost on", "boost off":
+		if err := do(ctx, opt, model.SetBoost{On: line == "boost on"}); err != nil {
+			return errReply(err)
+		}
+		return "OK " + line
 	case "delay on", "delay off":
 		on := line == "delay on"
 		if err := do(ctx, opt, model.SetRandomStartDelay{On: on}); err != nil {
@@ -164,6 +173,17 @@ func Handle(ctx context.Context, opt Options, line string) string {
 	}
 	if idx, rest, ok := timerPrefix(line); ok {
 		return handleTimer(ctx, opt, idx, rest)
+	}
+	if line == "boost" || strings.HasPrefix(line, "boost ") {
+		return replyBoostUsage
+	}
+	if line == "dispatch" || strings.HasPrefix(line, "dispatch ") {
+		// readRequest reads at most CtrlMaxRequest bytes, so a line that fills the buffer may have
+		// been cut off. For a dispatch list that would silently drop windows: refuse it (SPEC §10).
+		if len(line) >= config.CtrlMaxRequest {
+			return replyDispatchLong
+		}
+		return handleDispatch(ctx, opt, strings.Fields(line)[1:])
 	}
 	if arg, ok := strings.CutPrefix(line, "mock "); ok && opt.Mock != nil {
 		if strings.ContainsAny(arg, " \t") || arg == "" {
@@ -208,6 +228,36 @@ func handleTimer(ctx context.Context, opt Options, idx int, rest string) string 
 		return errReply(err)
 	}
 	return replyTimerOK
+}
+
+// handleDispatch serves "dispatch clear" and "dispatch START/END [START/END ...]" (SPEC §10).
+func handleDispatch(ctx context.Context, opt Options, words []string) string {
+	if len(words) == 0 {
+		return replyDispatchUsage
+	}
+	if len(words) == 1 && words[0] == "clear" {
+		if err := do(ctx, opt, model.SetDispatches{}); err != nil {
+			return errReply(err)
+		}
+		return "OK dispatches cleared"
+	}
+	ws := make([]model.Window, 0, len(words))
+	for _, w := range words {
+		win, err := model.ParseWindow(w)
+		if err != nil {
+			return replyDispatchUsage
+		}
+		ws = append(ws, win)
+	}
+	l, err := model.NewDispatchList(ws)
+	if err != nil {
+		logx.Warnf("dispatch list rejected: %v (the list held is kept)", err)
+		return "ERR invalid dispatch list: " + err.Error()
+	}
+	if err := do(ctx, opt, model.SetDispatches{List: l}); err != nil {
+		return errReply(err)
+	}
+	return fmt.Sprintf("OK dispatches set (%d held)", opt.Controller.Latest().Settings.Dispatches.N)
 }
 
 // ParseHHMM parses H:M with 1–2 digits each, hour < 24 and minute < 60, and returns minutes

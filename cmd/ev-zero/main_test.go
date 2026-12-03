@@ -29,6 +29,7 @@ func runCLI(t *testing.T, args ...string) (code int, stdout, stderr string) {
 }
 
 func TestUsageExitCodes(t *testing.T) {
+	w := "2030-01-01T00:00:00Z/2030-01-01T01:00:00Z"
 	for _, args := range [][]string{
 		{},
 		{"bogus"},
@@ -46,6 +47,7 @@ func TestUsageExitCodes(t *testing.T) {
 		{"keygen", "extra"},
 		{"version", "x"},
 		{"status", "--sock", ""},
+		{"dispatch", w, w, w, w, w, w},
 	} {
 		if code, _, stderr := runCLI(t, args...); code != exitUsage || !strings.Contains(stderr, "Usage:") {
 			t.Errorf("%v: code %d, stderr %q", args, code, stderr)
@@ -53,6 +55,10 @@ func TestUsageExitCodes(t *testing.T) {
 	}
 	if code, _, stderr := runCLI(t, "daemon", "--port", "x"); !strings.HasPrefix(stderr, "ev-zero: invalid --port\n") {
 		t.Errorf("invalid port: %d %q", code, stderr)
+	}
+	if code, _, stderr := runCLI(t, "dispatch", w, w, w, w, w, w); code != exitUsage ||
+		!strings.HasPrefix(stderr, "ev-zero: request too long (260 bytes, at most 254)\n") {
+		t.Errorf("long dispatch: %d %q", code, stderr)
 	}
 	if code, stdout, _ := runCLI(t, "--help"); code != exitOK || !strings.Contains(stdout, "ev-zero stop-charge") {
 		t.Errorf("--help: %d", code)
@@ -233,6 +239,7 @@ func TestClientExitCodes(t *testing.T) {
 	}{
 		{[]string{"on", "--sock", sock}, 0, "OK mode=On\n"},
 		{[]string{"timer", "--sock=" + sock}, 0, "OK mode=Timer\n"},
+		{[]string{"smart", "--sock", sock}, 0, "OK mode=Smart\n"},
 		{[]string{"t1", "on", "00:30", "05:30", "--sock", sock}, 0, "OK timer updated\n"},
 		{[]string{"t1", "--sock", sock, "on", "24:00", "05:30"}, 1, "ERR invalid HH:MM\n"},
 		{[]string{"t2", "maybe", "--sock", sock}, 1, "ERR usage: t1|t2 on|off [HH:MM HH:MM]\n"},

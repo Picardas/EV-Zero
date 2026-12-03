@@ -48,8 +48,9 @@
 #                       is, the radio works and the fault is upstream (router or ISP), so a reboot
 #                       cannot fix it;
 #                     - the daemon reports none of: a charge in progress (applied_charging: yes);
-#                       mode On (it comes back as Off after any restart); Timer mode with a trusted
-#                       clock and a vehicle connected (a reboot discards clock trust, SPEC §8.1.1).
+#                       mode On (it comes back as Off after any restart); Boost on (it does not
+#                       resume); Timer or Smart mode with a trusted clock and a vehicle connected
+#                       (a reboot discards clock trust, SPEC §8.1.1).
 #                       If "ev-zero status" fails while ev-zero.service is (re)starting, it is
 #                       retried once and, if it still fails, the reboot is inhibited. If it fails with
 #                       the unit down, nothing is inhibited.
@@ -562,7 +563,7 @@ neigh_reachable() {
 }
 
 # Daemon status, read at most once per run (SPEC §10 labels, padded to 20 columns).
-st_read=0 st_ok=0 st_timeout=0 st_unconfirmed="" st_mode="" st_applied="" st_clock="" st_state="" st_api=0
+st_read=0 st_ok=0 st_timeout=0 st_unconfirmed="" st_mode="" st_boost="" st_applied="" st_clock="" st_state="" st_api=0
 read_status() {
 	((st_read == 0)) || return 0
 	st_read=1
@@ -593,8 +594,10 @@ read_status() {
 	((rc == 0)) || return 0
 	st_ok=1
 	while IFS= read -r line; do
-		if [[ $line =~ ^mode:[[:space:]]+(Off|On|Timer)$ ]]; then
+		if [[ $line =~ ^mode:[[:space:]]+(Off|On|Timer|Smart)$ ]]; then
 			st_mode=${BASH_REMATCH[1]}
+		elif [[ $line =~ ^boost:[[:space:]]+(on|off)$ ]]; then
+			st_boost=${BASH_REMATCH[1]}
 		elif [[ $line =~ ^applied_charging:[[:space:]]+(yes|no)$ ]]; then
 			st_applied=${BASH_REMATCH[1]}
 		elif [[ $line =~ ^clock_synced:[[:space:]]+(yes|no)$ ]]; then
@@ -621,9 +624,11 @@ reboot_inhibitor() {
 		echo "a charge is in progress"
 	elif [[ $st_mode == On ]]; then
 		echo "mode is On (it would come back as Off after the reboot)"
-	elif [[ $st_mode == Timer && $st_clock == yes && -n $st_state ]] &&
+	elif [[ $st_boost == on ]]; then
+		echo "Boost is on (it would not resume after the reboot)"
+	elif [[ ($st_mode == Timer || $st_mode == Smart) && $st_clock == yes && -n $st_state ]] &&
 		((10#$st_state >= 9 && 10#$st_state <= 16 || 10#$st_state == 18)); then
-		echo "Timer mode with a trusted clock and a vehicle connected (a reboot would discard clock trust)"
+		echo "$st_mode mode with a trusted clock and a vehicle connected (a reboot would discard clock trust)"
 	fi
 }
 

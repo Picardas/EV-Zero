@@ -44,6 +44,13 @@ func (f *fakeController) Do(ctx context.Context, cmd model.Command) error {
 		s.RandomStartDelay = c.On
 	case model.ResetBridge:
 		return f.resetErr
+	case model.SetBoost:
+		if c.On && s.Mode != model.ModeTimer && s.Mode != model.ModeSmart {
+			return errors.New("invalid command: Boost needs mode Timer or Smart")
+		}
+		f.snap.Boost = c.On
+	case model.SetDispatches:
+		s.Dispatches = c.List
 	default:
 		return errors.New("unexpected command")
 	}
@@ -107,6 +114,10 @@ cpu_temp:           23.4 C
 wifi_rssi:          -70 dBm
 start_delay:        on (none pending)
 api_sessions:       1
+boost:              off
+smart_plan:         -
+dispatches:         0
+list_received:      -
 `
 
 func TestStatusExample(t *testing.T) {
@@ -166,8 +177,48 @@ func TestStatusVariants(t *testing.T) {
 			t.Errorf("short record: missing %q", want)
 		}
 	}
-	if n := strings.Count(got, "\n"); n != 26 {
-		t.Errorf("status has %d lines, want 26", n)
+	if n := strings.Count(got, "\n"); n != 30 {
+		t.Errorf("status has %d lines, want 30", n)
+	}
+}
+
+func TestF1_19_StatusDispatches(t *testing.T) {
+	s := exampleSnapshot()
+	s.Settings.Mode = model.ModeSmart
+	s.Settings.Dispatches = transcriptList
+	s.Boost = true
+	s.DispatchesReceived = 1796246045 // 2026-12-02T21:14:05Z
+	got := Status(s, "0.1.0", 1)
+	for _, want := range []string{
+		"boost:              on\n",
+		"smart_plan:         dispatch list\n",
+		"dispatches:         2\n",
+		"list_received:      " + model.FormatTime(1796246045) + "\n",
+		"dispatch_1:         " + transcriptList.W[0].String() + "\n",
+		"dispatch_2:         " + transcriptList.W[1].String() + "\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in\n%s", want, got)
+		}
+	}
+	if n := strings.Count(got, "\n"); n != 32 {
+		t.Errorf("status has %d lines, want 32", n)
+	}
+	for _, c := range []struct {
+		name   string
+		mode   model.Mode
+		fb, ok bool
+		want   string
+	}{
+		{"fallback", model.ModeSmart, true, true, "timer fallback"},
+		{"untrusted", model.ModeSmart, false, false, "waiting for clock"},
+		{"timer", model.ModeTimer, false, true, "-"},
+	} {
+		v := s
+		v.Settings.Mode, v.SmartFallback, v.ClockTrusted = c.mode, c.fb, c.ok
+		if got := Status(v, "0.1.0", 1); !strings.Contains(got, "smart_plan:         "+c.want+"\n") {
+			t.Errorf("%s: %s", c.name, got)
+		}
 	}
 }
 
@@ -286,6 +337,15 @@ func TestTranscript(t *testing.T) {
 		{"mock plug\n", replyUnknown + "\n"}, // not --mock
 		{"reboot\n", replyUnknown + "\n"},    // only the ESPHome API can reboot (SPEC §8.8)
 		{"restart\n", replyUnknown + "\n"},
+		{"smart\n", "OK mode=Smart\n"},
+		{"boost on\n", "OK boost on\n"},
+		{"boost off\n", "OK boost off\n"},
+		{"boost\n", "ERR usage: boost on|off\n"},
+		{"dispatch 2030-01-01T23:30:00Z/2030-01-02T05:30:00Z 2030-01-02T13:00:00Z/2030-01-02T13:30:00Z\n", "OK dispatches set (2 held)\n"},
+		{"dispatch clear\n", "OK dispatches cleared\n"},
+		{"dispatch tomorrow\n", "ERR usage: dispatch clear | dispatch START/END [START/END ...]\n"},
+		{"off\n", "OK mode=Off\n"},
+		{"boost on\n", "ERR invalid command: Boost needs mode Timer or Smart\n"},
 	} {
 		if got := rawRequest(t, path, s.req); got != s.want {
 			t.Errorf("%q: got %q, want %q", s.req, got, s.want)
@@ -306,6 +366,13 @@ func TestTranscript(t *testing.T) {
 		model.SetMode{Mode: model.ModeOff},
 		model.SetRandomStartDelay{On: false},
 		model.SetRandomStartDelay{On: true},
+		model.SetMode{Mode: model.ModeSmart},
+		model.SetBoost{On: true},
+		model.SetBoost{On: false},
+		model.SetDispatches{List: transcriptList},
+		model.SetDispatches{},
+		model.SetMode{Mode: model.ModeOff},
+		model.SetBoost{On: true},
 	}
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
@@ -316,6 +383,106 @@ func TestTranscript(t *testing.T) {
 		if fc.cmds[i] != want[i] {
 			t.Errorf("command %d = %#v, want %#v", i, fc.cmds[i], want[i])
 		}
+	}
+}
+
+// transcriptList is the list sent by the two-window dispatch request of the transcript.
+var transcriptList = func() model.DispatchList {
+	l, err := model.NewDispatchList([]model.Window{
+		{Start: 1893540600, End: 1893562200}, {Start: 1893589200, End: 1893591000}})
+	if err != nil {
+		panic(err)
+	}
+	return l
+}()
+
+func TestF1_19_SmartAndBoost(t *testing.T) {
+	fc := newFake()
+	opt := Options{Controller: fc}
+	h := func(line string) string { return Handle(context.Background(), opt, line) }
+	if got := h("smart"); got != "OK mode=Smart" {
+		t.Errorf("smart: %q", got)
+	}
+	if got := h("boost on"); got != "OK boost on" {
+		t.Errorf("boost on: %q", got)
+	}
+	if got := h("boost off"); got != "OK boost off" {
+		t.Errorf("boost off: %q", got)
+	}
+	fc.mu.Lock()
+	if fc.cmds[0] != (model.SetMode{Mode: model.ModeSmart}) || fc.cmds[1] != (model.SetBoost{On: true}) || fc.cmds[2] != (model.SetBoost{On: false}) {
+		t.Errorf("commands %v", fc.cmds)
+	}
+	fc.mu.Unlock()
+	h("off")
+	if got := h("boost on"); got != "ERR invalid command: Boost needs mode Timer or Smart" {
+		t.Errorf("boost on in Off: %q", got)
+	}
+	for _, l := range []string{"boost", "boost maybe", "boost on now"} {
+		if got := h(l); got != replyBoostUsage {
+			t.Errorf("%q: %q", l, got)
+		}
+	}
+	if got := h("Smart"); got != replyUnknown {
+		t.Errorf("Smart: %q", got)
+	}
+}
+
+func TestF1_19_Dispatch(t *testing.T) {
+	const w = "2030-01-01T00:00:00Z/2030-01-01T01:00:00Z"
+	fc := newFake()
+	opt := Options{Controller: fc}
+	h := func(line string) string { return Handle(context.Background(), opt, line) }
+	received := func() []model.Command {
+		fc.mu.Lock()
+		defer fc.mu.Unlock()
+		return append([]model.Command(nil), fc.cmds...)
+	}
+
+	if got := h("dispatch 2030-01-01T23:30:00Z/2030-01-02T05:30:00Z 2030-01-02T13:00:00Z/2030-01-02T13:30:00Z"); got != "OK dispatches set (2 held)" {
+		t.Errorf("two pairs: %q", got)
+	}
+	if c := received(); len(c) != 1 || c[0] != (model.SetDispatches{List: transcriptList}) {
+		t.Errorf("received %v", c)
+	}
+	if got := h("dispatch clear"); got != "OK dispatches cleared" {
+		t.Errorf("clear: %q", got)
+	}
+	if c := received(); len(c) != 2 || c[1] != (model.SetDispatches{}) {
+		t.Errorf("received %v", c)
+	}
+	n := len(received())
+	for _, l := range []string{"dispatch", "dispatch x", "dispatch 2030-01-01T00:00:00Z", "dispatch clear now"} {
+		if got := h(l); got != replyDispatchUsage {
+			t.Errorf("%q: %q", l, got)
+		}
+	}
+	if got := h("dispatch 2030-01-01T01:00:00Z/2030-01-01T00:00:00Z"); got != "ERR invalid dispatch list: window 1: end is not after start" {
+		t.Errorf("end before start: %q", got)
+	}
+	if len(received()) != n {
+		t.Errorf("rejected requests reached the controller: %v", received()[n:])
+	}
+	line := func(k int) string { return "dispatch" + strings.Repeat(" "+w, k) }
+	if len(line(5)) != 218 || len(line(6)) != 260 {
+		t.Fatalf("line lengths %d, %d", len(line(5)), len(line(6)))
+	}
+	if got := h(line(5)); got != "OK dispatches set (5 held)" {
+		t.Errorf("five pairs: %q", got)
+	}
+	n = len(received())
+	if got := h(line(6)); got != replyDispatchLong {
+		t.Errorf("six pairs: %q", got)
+	}
+	path, _, _ := startServer(t, Options{Controller: fc})
+	if got := rawRequest(t, path, line(6)+"\n"); got != replyDispatchLong+"\n" {
+		t.Errorf("six pairs through the socket: %q", got)
+	}
+	if got := rawRequest(t, path, line(5)+"\n"); got != "OK dispatches set (5 held)\n" {
+		t.Errorf("five pairs through the socket: %q", got)
+	}
+	if c := received(); len(c) != n+1 {
+		t.Errorf("commands after the long requests: %v", c[n:])
 	}
 }
 
@@ -457,7 +624,8 @@ func TestRequest(t *testing.T) {
 }
 
 func FuzzCtrlLine(f *testing.F) {
-	for _, s := range []string{"status", "t1 on 00:30 05:30", "t2 off", "mock plug", "delay on", "t1 on 7:5 8:00", "\x00", "t1 on : :"} {
+	for _, s := range []string{"status", "t1 on 00:30 05:30", "t2 off", "mock plug", "delay on", "t1 on 7:5 8:00", "\x00", "t1 on : :",
+		"boost on", "dispatch clear", "dispatch 2030-01-01T23:30:00Z/2030-01-02T05:30:00Z"} {
 		f.Add(s)
 	}
 	opt := Options{Controller: newFake(), Mock: func(string) error { return nil }}
