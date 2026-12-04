@@ -355,9 +355,13 @@ func (c *session) dispatch(ctx context.Context, typ uint16, body []byte) bool {
 		})
 	case *apipb.ListEntitiesRequest:
 		all := entities.All()
+		cur := c.srv.ctl.Latest().Settings.Tariff.Currency
+		c.push.mu.Lock()
+		c.push.listCur = cur
+		c.push.mu.Unlock()
 		msgs := make([]proto.Message, 0, len(all)+2)
 		for i := range all {
-			msgs = append(msgs, all[i].ListMessage())
+			msgs = append(msgs, all[i].ListMessage(cur))
 		}
 		msgs = append(msgs, entities.Actions()...)
 		c.send(append(msgs, &apipb.ListEntitiesDoneResponse{})...)

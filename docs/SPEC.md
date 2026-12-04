@@ -695,6 +695,13 @@ energy_total_kwh=%.6f          (0..1e9)
 random_start_delay=0|1         (default 1 when absent)
 dispatch=<start>/<end>         (one line per held window, none when the list is empty; times as
                                 2026-12-02T23:30:00Z; §8.9.1)
+peak_rate=%.4f                 (0..10; written only once set; §8.10.1)
+off_peak_rate=%.4f             (0..10; written only once set)
+rates_set_unix=<int>           (written only if known)
+off_peak_start=<0..1439>       (written only if not 1410, the default)
+off_peak_end=<0..1439>         (written only if not 330, the default)
+currency=<code>                (written only if not GBP, the default)
+six_hour_rule=1                (written only if on; 0 is also read)
 clock_sync_boot_id=<uuid>      (optional, §8.1.1; lower-case UUID as in /proc/sys/kernel/random/boot_id)
 clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole seconds, floored)
 ```
@@ -708,6 +715,10 @@ clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole s
   empty. If any line is invalid, or there are more than 16, the whole list is ignored with one warning. A
   file without the key, such as one from an earlier EV-Zero, loads with an empty list and no warning. An
   earlier EV-Zero ignores the key, and reads `mode=Smart` as invalid: it starts in Off with a warning.
+- **Cost settings** (§8.10.1). A key at its default is not written, so with the cost settings unused the file
+  is what an earlier EV-Zero writes. An invalid value of any of these keys keeps the default and logs the
+  usual warning. `Format(Parse(x))` is a fixed point, so each rate is rounded to 4 decimals when it is read
+  and `-0` becomes `0`.
 
 - Unknown keys are ignored.
 - An invalid value keeps the default and logs a warning.
@@ -894,6 +905,24 @@ Home Assistant passes on (§9.6.2). The charger never fetches them itself.
   or timer window power continues with no gap.
 - Each start and end logs one INF line naming the reason.
 
+### 8.10 Charging cost
+
+The charger estimates what its charging cost. It is an estimate from the board's voltage and current
+readings, not a bill.
+
+#### 8.10.1 Price data
+
+Held in the state file (§8.6): a **peak rate** and an **off-peak rate** (per kWh including VAT, 0 to 10,
+4 decimals, each unset until first set), the **standard off-peak window** (start and end as minutes of
+the local day, default 23:30–05:30, with the timer rules of §8.2), the **currency** (one of `GBP`, `EUR`,
+`USD`, `AUD`, `CAD`, `CHF`, `DKK`, `NOK`, `NZD`, `PLN`, `SEK`; default `GBP`), the **six-hour rule** switch
+(default off) and the dispatch list (§8.9.1).
+
+- **Rates Last Set** moves on every accepted rate command, to the current time, or to unknown if the
+  clock is not trusted. The charger makes no judgement about how old the rates are.
+- Changing the currency relabels the totals; it does not convert or reset them. Because units are sent
+  when the entities are listed, the API sessions are closed so that Home Assistant lists them again.
+
 ---
 
 ## 9. ESPHome native API (`esphome/*`)
@@ -965,13 +994,13 @@ hand-maintained ID table.
 | C→S | 11 | ListEntitiesRequest | Send 12/16/17/18/49/52/61/103 per §9.6, then 41 (§9.6.2), then 19 |
 | C→S | 20 | SubscribeStatesRequest | Full snapshot, then on-change pushes (§9.5) |
 | C→S | 28 | SubscribeLogsRequest | Forward log lines at or below the requested level as 29 `{1: level, 3: message}` (there is no field 2), to that session only. On subscribe, first replay the **missed-line buffer** (§11.1), then stream live. |
-| C→S | 33 | SwitchCommandRequest | Timer enable switches, Randomised Start Delay, Boost (§8.9.3) |
+| C→S | 33 | SwitchCommandRequest | Timer enable switches, Randomised Start Delay, Boost (§8.9.3), Six-Hour Rule |
 | S→C | 41 | ListEntitiesServicesResponse | Sent once in ListEntities, after the entities: the set_dispatches action (§9.6.2) |
 | C→S | 42 | ExecuteServiceRequest | The set_dispatches action (§9.6.2). No reply. An unknown key is ignored with a DBG log. |
-| C→S | 51 | NumberCommandRequest | Voltage correction: must be finite and within 50..150, else ignored |
-| C→S | 54 | SelectCommandRequest | Exactly `Off`/`On`/`Timer`/`Smart`, else ignored |
+| C→S | 51 | NumberCommandRequest | Voltage correction (finite, 50..150) and the two rates (finite, 0..10, rounded to 4 decimals); else ignored |
+| C→S | 54 | SelectCommandRequest | Charge Mode: exactly `Off`/`On`/`Timer`/`Smart`. Currency: exactly one of its options. Else ignored |
 | C→S | 62 | ButtonCommandRequest | 0x1040: bridge reset, debounced to 5 s. 0x1060: reboot (§8.8). No reply; buttons have no state. |
-| C→S | 105 | TimeCommandRequest | hour < 24, minute < 60; seconds stored as 0 |
+| C→S | 105 | TimeCommandRequest | hour < 24, minute < 60; seconds stored as 0. Timers and the off-peak window |
 | C→S | other | including 34, 36, 38; **never implement 124/125** | DBG "ignoring unknown ESPHome msg type %d", no reply |
 
 - Unmarshalling is **permissive about unknown fields**, which protobuf-go does by default. HA 2026 sends newer
@@ -986,7 +1015,7 @@ hand-maintained ID table.
 - **After that, push on change only:**
   - Sensors: on a change at their published precision (accuracy_decimals), at most once per second.
     `cpu_temperature` and `wifi_signal` at most every 30 s.
-  - Booleans, texts, the select, switches, times and the number: immediately.
+  - Booleans, texts, the selects, switches, times and numbers: immediately.
   - Transitions into or out of `missing_state`: always.
 - **Missing while `controller_connected == 0`:**
   - charger_state, charging_current, mains_voltage, charging_power, mains_frequency;
@@ -996,9 +1025,10 @@ hand-maintained ID table.
   - watchdog_* and hardware_max_current when it is shorter than 66;
   - charging_current and charging_power when it is shorter than 76.
 - **Never missing:** the energy totals, rs485_errors, controller_connected, clock_synced,
-  start_delay_remaining, status and the config entities, boost and dispatch_windows.
+  start_delay_remaining, status and the other config entities, boost and dispatch_windows.
 - **Missing when there is nothing to show:** next_dispatch_start and next_dispatch_end with no window held;
-  dispatches_last_received until a list arrives after a start.
+  dispatches_last_received until a list arrives after a start; peak_rate and off-peak_rate until set;
+  rates_last_set while unknown.
 
 ### 9.6 Entities
 
@@ -1049,8 +1079,17 @@ Assistant adds it disabled.
 | 0x2011 | text_sensor | Next Dispatch End | next_dispatch_end | | | timestamp | | | | yes | End of that window |
 | 0x2012 | sensor | Dispatch Windows | dispatch_windows | mdi:calendar-clock | | | measurement | 0 | | yes | Windows held, 0–16 |
 | 0x2013 | text_sensor | Dispatches Last Received | dispatches_last_received | | | timestamp | | | 2 | yes | When a valid list last arrived (§8.9.1); missing after a restart |
+| 0x1080 | number | Peak Rate | peak_rate | mdi:cash | {cur}/kWh | | | | 1 | yes | min 0, max 10, step 0.0001, mode BOX; missing until set |
+| 0x1081 | number | Off-Peak Rate | off-peak_rate | mdi:cash | {cur}/kWh | | | | 1 | yes | As Peak Rate |
+| 0x1082 | time | Off-Peak Start | off-peak_start | mdi:clock-start | | | | | 1 | yes | Standard off-peak window, default 23:30 |
+| 0x1083 | time | Off-Peak End | off-peak_end | mdi:clock-end | | | | | 1 | yes | Default 05:30 |
+| 0x1084 | select | Currency | currency | mdi:cash-multiple | | | | | 1 | yes | Options `GBP`, `EUR`, `USD`, `AUD`, `CAD`, `CHF`, `DKK`, `NOK`, `NZD`, `PLN`, `SEK` |
+| 0x1085 | switch | Six-Hour Rule | six-hour_rule | mdi:timer-sand | | | | | 1 | yes | §8.10.3, default off |
+| 0x2026 | text_sensor | Rates Last Set | rates_last_set | | | timestamp | | | 2 | yes | Missing if unknown |
 
-That is 39 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
+That is 46 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
+
+`{cur}` in the Unit column is the currency code held (§8.10.1), filled in when the entity is listed.
 
 #### 9.6.1 Status
 
@@ -1693,13 +1732,13 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 |---|---|
 | eoproto | Checksums. Every frame in `mcu-frames.json`, including the discover reply. Lowercase-hex rejection, garbage resync, records of length below 66, 66 and 76, non-hex fields, unknown states, amps↔duty for 0..40 A. |
 | controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. Smart mode (§8.9): window truth table, fallback equal to Timer tick for tick, no delay on dispatch starts, hold-off, untrusted clock, one-shot windows, list saved only on change, list ignored outside Smart. Boost: each end condition, refusal in Off and On, not saved. |
-| state | Round-trip. Loading `state-file-example.txt`. Invalid fields, truncation, CRLF. Clock record: absent, valid, partial, invalid, floored to seconds, not written without a valid record. |
+| state | Round-trip. Loading `state-file-example.txt`. Invalid fields, truncation, CRLF. Clock record: absent, valid, partial, invalid, floored to seconds, not written without a valid record. Tariff keys. |
 | state (identity, §8.6.1) | Format and parse round-trip; CRLF, blank lines and unknown keys ignored; another `version` read with a warning; invalid, multicast and all-zero `wlan_mac` dropped with a warning; atomic 0600 save; a missing file is silent. |
 | sysinfo (MAC) | wlan0's permanent address from `ETHTOOL_GPERMADDR`, else sysfs with `addr_assign_type` 0; a current, randomised address is not reported as permanent; missing interfaces. |
 | cmd/ev-zero (MAC, §9.7) | Resolution order permanent → saved → current → eth0 → none; only a permanent address is saved; a changed permanent address logs the WRN and is saved; with no MAC, port 6053 accepts and closes connections until one is found, then serves; the address in use never changes mid-run; `--mock` leaves the identity file alone. |
 | esphome/noise | Deterministic vector byte for byte (injected RNG). Interop with a flynn/noise initiator. Reject bytes. |
 | esphome/server | Each message type. Unknown-field tolerance. Oversize frames. Session and handshake limits. Backoff. Keepalive ping and close, using a fake clock. Log forwarding: level filtering, missed-line buffer (fills only while no subscriber is connected; replay order; timestamp prefix; drop summary; no duplicates across reconnects; byte and line caps). |
-| esphome/entities | 39 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. The Dis column. The set_dispatches action: listing, decoding, every invalid form of §9.6.2. |
+| esphome/entities | 46 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. The Dis column. The set_dispatches action: listing, decoding, every invalid form of §9.6.2. |
 | esphome/server (reboot) | A Restart press from a Noise client reaches the controller as Reboot naming the client IP, and pushes nothing |
 | controller (reboot, §8.8) | With an injected Rebooter, never a real one: strict order (duty-0 tick sent and logged, then save, then request); repeat presses ignored while pending; request error lifts the hold; 60 s timeout withdraws the request and lifts the hold; never after shutdown has begun; uptime guard; no Rebooter; board offline. The hold forces 0 at once and keeps a pending start delay. |
 | reboot | Request creates a 0600 file, accepts an existing one, does not follow a symlink; Cancel tolerates a missing file |
@@ -1722,7 +1761,7 @@ None of them may panic, and none may allocate without bound.
 
 The tests start the daemon in-process with the mock backend on `127.0.0.1:0`. A Go test client (a flynn/noise
 initiator) runs:
-- handshake, Hello, DeviceInfo, ListEntities (all 39 and the action checked), subscribe;
+- handshake, Hello, DeviceInfo, ListEntities (all 46 and the action checked), subscribe;
 - every command, asserting the state pushes and the persisted state;
 - the plaintext probe, a wrong key, an oversize frame, a 4th session;
 - log streaming: subscribe, receive live lines; disconnect, trigger events, reconnect, receive them replayed once;
@@ -1829,7 +1868,7 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | # | Test | Pass if |
 |---|---|---|
 | 1 | `ev-zero probe`, with nothing else using the board | Full 76-char record decoded; values plausible. Pilot duty shows 100 % at idle. |
-| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 39 entities, defaults as in §8.2, RSS within the §2.4 budget |
+| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 46 entities, defaults as in §8.2, RSS within the §2.4 budget |
 | 3 | `ev-zero status` while idle for 10 min | `rs485_errors` stable, no reconnects, no SIGSYS in the journal |
 | 4 | Set mode On with the car plugged in | State 12; `charge_duty` 0x215; about 32 A; power and energy accrue. Switching Off brings the current below 1 A within 10 s. |
 | 5 | `systemctl stop ev-zero` mid-charge | Current below 1 A within 10 s; journal shows "board confirmed duty 0" |

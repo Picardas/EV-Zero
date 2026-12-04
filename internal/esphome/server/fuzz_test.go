@@ -29,6 +29,8 @@ func FuzzMessage(f *testing.F) {
 	seed(&apipb.NumberCommandRequest{Key: entities.KeyVoltageCorrection, State: 99})
 	seed(&apipb.TimeCommandRequest{Key: entities.KeyTimer1Start, Hour: 25})
 	seed(&apipb.SwitchCommandRequest{Key: entities.KeyTimer2Enabled, State: true})
+	seed(&apipb.NumberCommandRequest{Key: entities.KeyPeakRate, State: 0.3})
+	seed(&apipb.SelectCommandRequest{Key: entities.KeyCurrency, State: "EUR"})
 	seed(&apipb.ButtonCommandRequest{Key: entities.KeyResetBridge})
 	seed(&apipb.ButtonCommandRequest{Key: entities.KeyRestart})
 	seed(&apipb.ExecuteServiceRequest{Key: entities.KeySetDispatches, Args: []*apipb.ExecuteServiceArgument{

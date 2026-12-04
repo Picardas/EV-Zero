@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -61,6 +62,7 @@ type Settings struct {
 	EnergyTotalKWh    float64
 	RandomStartDelay  bool
 	Dispatches        DispatchList // FEAT 1 (SPEC §8.9.1)
+	Tariff            Tariff       // FEAT 2 (SPEC §8.10.1)
 }
 
 // DefaultSettings returns the fresh-install defaults (SPEC §8.2).
@@ -70,7 +72,54 @@ func DefaultSettings() Settings {
 		Timers:            [2]Timer{{Start: 30, End: 270}, {}},
 		VoltageCorrection: config.VoltageCorrDefault,
 		RandomStartDelay:  true,
+		Tariff: Tariff{
+			OffPeakStart: config.OffPeakStartDefault,
+			OffPeakEnd:   config.OffPeakEndDefault,
+			Currency:     config.CurrencyDefault,
+		},
 	}
+}
+
+// Tariff is the persisted price data (SPEC §8.10.1).
+type Tariff struct {
+	PeakRate, OffPeakRate    float64 // per kWh including VAT, 4 decimals; valid if the Set flag is true
+	PeakSet, OffPeakSet      bool
+	RatesSetAt               int64  // Unix time of the last accepted rate command; 0 unknown
+	OffPeakStart, OffPeakEnd uint16 // standard off-peak window, minutes since local midnight
+	Currency                 string // one of config.Currencies
+	SixHourRule              bool
+}
+
+// Priced reports whether both rates are set.
+func (t Tariff) Priced() bool { return t.PeakSet && t.OffPeakSet }
+
+// RoundRate rounds a rate to the 4 decimals held and stored; -0 becomes 0.
+func RoundRate(v float64) float64 {
+	r := math.Round(v*1e4) / 1e4
+	if r == 0 {
+		return 0
+	}
+	return r
+}
+
+// Band is the price band of a half-hour block (SPEC §8.10.3).
+type Band uint8
+
+// Price bands.
+const (
+	BandUnknown Band = iota
+	BandOffPeak
+	BandPeak
+)
+
+func (b Band) String() string {
+	switch b {
+	case BandOffPeak:
+		return "off-peak"
+	case BandPeak:
+		return "peak"
+	}
+	return ""
 }
 
 // MaxTime is 9999-12-31T23:59:59Z, the last time FormatTime can print and ParseTime accepts.
@@ -361,6 +410,24 @@ type SetDispatches struct{ List DispatchList }
 // SetBoost turns Boost on or off (SPEC §8.9.3).
 type SetBoost struct{ On bool }
 
+// SetRate sets the peak or off-peak rate per kWh, 0..config.RateMax (SPEC §8.10.1).
+type SetRate struct {
+	Peak  bool    // true: the peak rate; false: the off-peak rate
+	Value float64 // per kWh, 0..config.RateMax
+}
+
+// SetOffPeakStart sets the start of the standard off-peak window, in minutes since local midnight.
+type SetOffPeakStart struct{ Minute uint16 }
+
+// SetOffPeakEnd sets the end of the standard off-peak window, in minutes since local midnight.
+type SetOffPeakEnd struct{ Minute uint16 }
+
+// SetCurrency sets the currency code, one of config.Currencies.
+type SetCurrency struct{ Code string }
+
+// SetSixHourRule turns the six-hour rule on or off (SPEC §8.10.3).
+type SetSixHourRule struct{ On bool }
+
 // ResetBridge resets the SC16IS7xx RS-485 bridge (debounced to once per 5 s).
 type ResetBridge struct{}
 
@@ -371,6 +438,11 @@ type Reboot struct{ From string }
 func (SetMode) isCommand()              {}
 func (SetDispatches) isCommand()        {}
 func (SetBoost) isCommand()             {}
+func (SetRate) isCommand()              {}
+func (SetOffPeakStart) isCommand()      {}
+func (SetOffPeakEnd) isCommand()        {}
+func (SetCurrency) isCommand()          {}
+func (SetSixHourRule) isCommand()       {}
 func (SetTimerEnabled) isCommand()      {}
 func (SetTimerStart) isCommand()        {}
 func (SetTimerEnd) isCommand()          {}

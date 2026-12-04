@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/Picardas/ev-zero/internal/config"
@@ -556,6 +557,56 @@ func (c *Core) Command(cmd model.Command) (changed bool, err error) {
 		case !v.On && c.boost:
 			c.endBoost("switched off")
 		}
+	case model.SetRate:
+		p := v.Value
+		if math.IsNaN(p) || p < 0 || p > config.RateMax {
+			return false, fmt.Errorf("%w: rate %v", ErrInvalid, p)
+		}
+		p = model.RoundRate(p)
+		t, name := &c.s.Tariff, "off-peak"
+		if v.Peak {
+			t.PeakRate, t.PeakSet, name = p, true, "peak"
+		} else {
+			t.OffPeakRate, t.OffPeakSet = p, true
+		}
+		t.RatesSetAt = 0 // unknown unless the clock is trusted (SPEC §8.10.1)
+		if !c.wall.IsZero() {
+			t.RatesSetAt = c.wall.Unix()
+		}
+		c.logf(logx.Info, "%s rate -> %.4f %s/kWh", name, p, t.Currency)
+	case model.SetOffPeakStart:
+		if err := checkMinute(v.Minute); err != nil {
+			return false, err
+		}
+		if t := &c.s.Tariff; v.Minute != t.OffPeakStart {
+			t.OffPeakStart = v.Minute
+			c.logOffPeak()
+		}
+	case model.SetOffPeakEnd:
+		if err := checkMinute(v.Minute); err != nil {
+			return false, err
+		}
+		if t := &c.s.Tariff; v.Minute != t.OffPeakEnd {
+			t.OffPeakEnd = v.Minute
+			c.logOffPeak()
+		}
+	case model.SetCurrency:
+		if !slices.Contains(config.Currencies, v.Code) {
+			return false, fmt.Errorf("%w: currency %q", ErrInvalid, v.Code)
+		}
+		if v.Code != c.s.Tariff.Currency {
+			c.s.Tariff.Currency = v.Code
+			c.logf(logx.Warn, "currency -> %s (the cost totals are not converted)", v.Code)
+		}
+	case model.SetSixHourRule:
+		if v.On != c.s.Tariff.SixHourRule {
+			c.s.Tariff.SixHourRule = v.On
+			if v.On {
+				c.logf(logx.Info, "six-hour rule on")
+			} else {
+				c.logf(logx.Info, "six-hour rule off")
+			}
+		}
 	case model.SetTimerEnabled:
 		if err := checkIndex(v.Index); err != nil {
 			return false, err
@@ -615,6 +666,12 @@ func (c *Core) Command(cmd model.Command) (changed bool, err error) {
 		c.dirty = true
 	}
 	return changed, nil
+}
+
+func (c *Core) logOffPeak() {
+	t := c.s.Tariff
+	c.logf(logx.Info, "off-peak window -> %02d:%02d - %02d:%02d",
+		t.OffPeakStart/60, t.OffPeakStart%60, t.OffPeakEnd/60, t.OffPeakEnd%60)
 }
 
 func onOff(b bool, on, off string) string {

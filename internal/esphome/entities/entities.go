@@ -7,6 +7,7 @@ package entities
 import (
 	"fmt"
 	"math"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
@@ -127,8 +128,10 @@ func quantize(v float64, dec int32) float64 {
 	return math.Round(v*p) / p
 }
 
-// ListMessage returns the entity's ListEntities*Response.
-func (e *Entity) ListMessage() proto.Message {
+// ListMessage returns the entity's ListEntities*Response. cur is the currency code that replaces
+// {cur} in the unit (SPEC §9.6).
+func (e *Entity) ListMessage(cur string) proto.Message {
+	unit := strings.ReplaceAll(e.Unit, "{cur}", cur)
 	switch e.Platform {
 	case Select:
 		return &apipb.ListEntitiesSelectResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
@@ -142,7 +145,7 @@ func (e *Entity) ListMessage() proto.Message {
 	case Number:
 		return &apipb.ListEntitiesNumberResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
 			Icon: e.Icon, MinValue: e.Min, MaxValue: e.Max, Step: e.Step, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault,
-			UnitOfMeasurement: e.Unit, Mode: e.Mode, DeviceClass: e.DeviceClass}
+			UnitOfMeasurement: unit, Mode: e.Mode, DeviceClass: e.DeviceClass}
 	case Button:
 		return &apipb.ListEntitiesButtonResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
 			Icon: e.Icon, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault, DeviceClass: e.DeviceClass}
@@ -151,7 +154,7 @@ func (e *Entity) ListMessage() proto.Message {
 			Icon: e.Icon, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault, DeviceClass: e.DeviceClass}
 	case Sensor:
 		return &apipb.ListEntitiesSensorResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,
-			Icon: e.Icon, UnitOfMeasurement: e.Unit, AccuracyDecimals: e.Decimals,
+			Icon: e.Icon, UnitOfMeasurement: unit, AccuracyDecimals: e.Decimals,
 			DeviceClass: e.DeviceClass, StateClass: e.StateClass, EntityCategory: e.Category, DisabledByDefault: e.DisabledByDefault}
 	case BinarySensor:
 		return &apipb.ListEntitiesBinarySensorResponse{ObjectId: e.ObjectID, Key: e.Key, Name: e.Name,

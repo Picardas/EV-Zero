@@ -1118,6 +1118,7 @@ func TestCommands(t *testing.T) {
 		},
 		VoltageCorrection: 150,
 		RandomStartDelay:  true,
+		Tariff:            model.DefaultSettings().Tariff,
 	}
 	if c.Settings() != want || !c.Dirty() {
 		t.Fatalf("settings %+v dirty=%v", c.Settings(), c.Dirty())

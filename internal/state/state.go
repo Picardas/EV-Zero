@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -154,6 +155,48 @@ func Parse(data []byte) (File, []string) {
 				continue
 			}
 			dispatch = append(dispatch, w)
+		case "peak_rate", "off_peak_rate":
+			v, err := strconv.ParseFloat(val, 64)
+			if err != nil || !(v >= 0 && v <= config.RateMax) {
+				bad(key, val)
+				continue
+			}
+			if key == "peak_rate" {
+				s.Tariff.PeakRate, s.Tariff.PeakSet = model.RoundRate(v), true
+			} else {
+				s.Tariff.OffPeakRate, s.Tariff.OffPeakSet = model.RoundRate(v), true
+			}
+		case "rates_set_unix":
+			n, err := strconv.ParseInt(val, 10, 64)
+			if err != nil || n < 1 || n > model.MaxTime {
+				bad(key, val)
+				continue
+			}
+			s.Tariff.RatesSetAt = n
+		case "off_peak_start", "off_peak_end":
+			n, err := strconv.ParseUint(val, 10, 16)
+			if err != nil || n >= config.MinutesPerDay {
+				bad(key, val)
+				continue
+			}
+			if key == "off_peak_start" {
+				s.Tariff.OffPeakStart = uint16(n)
+			} else {
+				s.Tariff.OffPeakEnd = uint16(n)
+			}
+		case "currency":
+			if !slices.Contains(config.Currencies, val) {
+				bad(key, val)
+				continue
+			}
+			s.Tariff.Currency = val
+		case "six_hour_rule":
+			b, ok := parseBool(val)
+			if !ok {
+				bad(key, val)
+				continue
+			}
+			s.Tariff.SixHourRule = b
 		case keyBootID:
 			seenClock = true
 			if !model.ValidBootID(val) {
@@ -237,6 +280,29 @@ func Format(f File) []byte {
 		corr, energy, b2i(s.RandomStartDelay))
 	for _, w := range s.Dispatches.Windows() {
 		b = fmt.Appendf(b, "dispatch=%s\n", w)
+	}
+	t := s.Tariff
+	rateOK := func(v float64) bool { return v >= 0 && v <= config.RateMax }
+	if t.PeakSet && rateOK(t.PeakRate) {
+		b = fmt.Appendf(b, "peak_rate=%.4f\n", t.PeakRate)
+	}
+	if t.OffPeakSet && rateOK(t.OffPeakRate) {
+		b = fmt.Appendf(b, "off_peak_rate=%.4f\n", t.OffPeakRate)
+	}
+	if t.RatesSetAt > 0 {
+		b = fmt.Appendf(b, "rates_set_unix=%d\n", t.RatesSetAt)
+	}
+	if t.OffPeakStart != config.OffPeakStartDefault {
+		b = fmt.Appendf(b, "off_peak_start=%d\n", t.OffPeakStart)
+	}
+	if t.OffPeakEnd != config.OffPeakEndDefault {
+		b = fmt.Appendf(b, "off_peak_end=%d\n", t.OffPeakEnd)
+	}
+	if t.Currency != config.CurrencyDefault && slices.Contains(config.Currencies, t.Currency) {
+		b = fmt.Appendf(b, "currency=%s\n", t.Currency)
+	}
+	if t.SixHourRule {
+		b = append(b, "six_hour_rule=1\n"...)
 	}
 	if c := f.Clock; model.ValidBootID(c.BootID) && c.Boottime >= 0 && c.Boottime/time.Second <= maxBoottimeS {
 		b = fmt.Appendf(b, "%s=%s\n%s=%d\n", keyBootID, c.BootID, keyBoottimeS, int64(c.Boottime/time.Second))

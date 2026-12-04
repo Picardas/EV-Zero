@@ -60,6 +60,7 @@ func TestLoadStateFileExample(t *testing.T) {
 		VoltageCorrection: 77.8,
 		EnergyTotalKWh:    0.003731,
 		RandomStartDelay:  true, // key absent, so the default applies
+		Tariff:            model.DefaultSettings().Tariff,
 	}
 	if s != want {
 		t.Fatalf("got %+v\nwant %+v", s, want)
@@ -213,6 +214,7 @@ func TestRoundTrip(t *testing.T) {
 		VoltageCorrection: 101.25,
 		EnergyTotalKWh:    1234.567891,
 		RandomStartDelay:  false,
+		Tariff:            model.DefaultSettings().Tariff,
 	}
 	if err := saveSettings(path, in); err != nil {
 		t.Fatal(err)
@@ -356,6 +358,7 @@ func FuzzStateFile(f *testing.F) {
 	f.Add(Format(File{Settings: model.DefaultSettings(), Clock: model.ClockSync{BootID: testBootID, Boottime: time.Hour}}))
 	f.Add([]byte("mode=Smart\ndispatch=2026-12-02T23:30:00Z/2026-12-03T05:30:00Z\ndispatch=2026-12-01T01:00:00+01:00/2026-12-01T02:00:00Z\n"))
 	f.Add([]byte("dispatch=9999-12-31T22:00:00Z/9999-12-31T23:59:59Z\n"))
+	f.Add([]byte("peak_rate=0.3000\noff_peak_rate=0.0700\nrates_set_unix=1796254200\noff_peak_start=1380\noff_peak_end=300\ncurrency=EUR\nsix_hour_rule=1\n"))
 	f.Add([]byte("mode=On\r\nt1_start=1439\r\nvoltage_correction=1e308\n=\n==\nrandom_start_delay=1"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		file, _ := Parse(data)
@@ -457,6 +460,46 @@ func TestF1_9_DispatchInvalidInFile(t *testing.T) {
 		if f.Settings.Dispatches != (model.DispatchList{}) || f.Settings.Mode != model.ModeSmart ||
 			f.Settings.Timers[0].Start != 425 || f.Settings.VoltageCorrection != 90 {
 			t.Errorf("%s: settings %+v", name, f.Settings)
+		}
+	}
+}
+
+func nonDefaultTariff() model.Tariff {
+	return model.Tariff{PeakRate: 0.3, PeakSet: true, OffPeakRate: 0.07, OffPeakSet: true,
+		RatesSetAt: 1796254200, OffPeakStart: 1380, OffPeakEnd: 300, Currency: "EUR", SixHourRule: true}
+}
+
+func TestF2_1_TariffRoundTrip(t *testing.T) {
+	s := model.DefaultSettings()
+	s.Tariff = nonDefaultTariff()
+	out := formatSettings(s)
+	got, warns := parseSettings(out)
+	if len(warns) != 0 || got != s {
+		t.Fatalf("got %+v %q\nfile %q", got, warns, out)
+	}
+	def := string(formatSettings(model.DefaultSettings()))
+	for _, k := range []string{"peak_rate", "off_peak_rate", "rates_set_unix", "off_peak_start", "off_peak_end", "currency", "six_hour_rule"} {
+		if strings.Contains(def, k+"=") {
+			t.Errorf("default settings write %s", k)
+		}
+	}
+}
+
+func TestF2_1_TariffInvalidInFile(t *testing.T) {
+	for _, line := range []string{
+		"peak_rate=-0.1", "peak_rate=10.0001", "peak_rate=NaN", "peak_rate=abc",
+		"off_peak_rate=-0.1", "off_peak_rate=10.0001", "off_peak_rate=NaN", "off_peak_rate=abc",
+		"off_peak_start=1440", "off_peak_end=1440", "currency=XXX", "currency=gbp",
+		"six_hour_rule=2", "rates_set_unix=0", "rates_set_unix=-5",
+	} {
+		s, warns := parseSettings([]byte("version=1\nmode=Timer\n" + line + "\n"))
+		if len(warns) != 1 || !strings.HasPrefix(warns[0], "state file: invalid ") {
+			t.Errorf("%s: warnings %q", line, warns)
+		}
+		want := model.DefaultSettings()
+		want.Mode = model.ModeTimer
+		if s != want {
+			t.Errorf("%s: settings %+v", line, s)
 		}
 	}
 }

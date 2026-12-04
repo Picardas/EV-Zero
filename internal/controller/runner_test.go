@@ -1497,3 +1497,29 @@ func TestF1_14_BoostDoesNotSurviveRestart(t *testing.T) {
 		t.Errorf("state file mentions boost:\n%s", b)
 	}
 }
+
+func TestF2_1_TariffSurvivesRestart(t *testing.T) {
+	g := newRig(t, "")
+	g.start()
+	g.nudge()
+	g.do(model.SetRate{Peak: true, Value: 0.3})
+	g.do(model.SetRate{Value: 0.07})
+	g.do(model.SetOffPeakStart{Minute: 1380})
+	g.do(model.SetOffPeakEnd{Minute: 300})
+	g.do(model.SetCurrency{Code: "EUR"})
+	g.do(model.SetSixHourRule{On: true})
+	want := g.r.Latest().Settings.Tariff
+	if !want.Priced() || want.Currency != "EUR" || !want.SixHourRule || want.OffPeakStart != 1380 {
+		t.Fatalf("tariff before stop: %+v", want)
+	}
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	g2 := newRig(t, "", func(o *Options) { o.StatePath = g.path })
+	g2.path = g.path
+	g2.start()
+	g2.nudge()
+	if got := g2.r.Latest().Settings.Tariff; got != want {
+		t.Fatalf("after restart: %+v, want %+v", got, want)
+	}
+}

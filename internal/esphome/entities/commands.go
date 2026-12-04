@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"google.golang.org/protobuf/proto"
 
@@ -39,12 +40,22 @@ func Decode(m proto.Message) (cmd model.Command, key uint32, err error) {
 			return model.SetRandomStartDelay{On: r.State}, r.Key, nil
 		case KeyBoost:
 			return model.SetBoost{On: r.State}, r.Key, nil
+		case KeySixHourRule:
+			return model.SetSixHourRule{On: r.State}, r.Key, nil
 		}
 	case *apipb.NumberCommandRequest:
 		if e := lookup(r.Key, Number); e == nil {
 			return nil, 0, unknown(r.Key)
 		}
 		v := float64(r.State)
+		switch r.Key {
+		case KeyPeakRate, KeyOffPeakRate:
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > config.RateMax {
+				return nil, r.Key, fmt.Errorf("%w: rate %v", ErrInvalidValue, r.State)
+			}
+			// The wire value is a float32; RoundRate gives exactly 0.3 and 0.07 (SPEC §8.10.1).
+			return model.SetRate{Peak: r.Key == KeyPeakRate, Value: model.RoundRate(v)}, r.Key, nil
+		}
 		if math.IsNaN(v) || math.IsInf(v, 0) || v < config.VoltageCorrMin || v > config.VoltageCorrMax {
 			return nil, r.Key, fmt.Errorf("%w: voltage correction %v", ErrInvalidValue, r.State)
 		}
@@ -53,6 +64,12 @@ func Decode(m proto.Message) (cmd model.Command, key uint32, err error) {
 	case *apipb.SelectCommandRequest:
 		if e := lookup(r.Key, Select); e == nil {
 			return nil, 0, unknown(r.Key)
+		}
+		if r.Key == KeyCurrency {
+			if !slices.Contains(config.Currencies, r.State) {
+				return nil, r.Key, fmt.Errorf("%w: currency %q", ErrInvalidValue, r.State)
+			}
+			return model.SetCurrency{Code: r.State}, r.Key, nil
 		}
 		mode, err := model.ParseMode(r.State, false)
 		if err != nil {
@@ -89,6 +106,10 @@ func Decode(m proto.Message) (cmd model.Command, key uint32, err error) {
 			return model.SetTimerStart{Index: 1, Minute: minute}, r.Key, nil
 		case KeyTimer2End:
 			return model.SetTimerEnd{Index: 1, Minute: minute}, r.Key, nil
+		case KeyOffPeakStart:
+			return model.SetOffPeakStart{Minute: minute}, r.Key, nil
+		case KeyOffPeakEnd:
+			return model.SetOffPeakEnd{Minute: minute}, r.Key, nil
 		}
 	default:
 		return nil, 0, errors.New("not an entity command")

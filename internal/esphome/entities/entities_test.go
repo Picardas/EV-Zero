@@ -86,8 +86,8 @@ var stateClassNames = map[apipb.SensorStateClass]string{
 // TestTableMatchesSpec checks every attribute against SPEC §9.6 (SPEC §13.1).
 func TestTableMatchesSpec(t *testing.T) {
 	rows := specTable(t)
-	if len(rows) != 39 || len(All()) != 39 {
-		t.Fatalf("spec rows %d, table %d; want 39", len(rows), len(All()))
+	if len(rows) != 46 || len(All()) != 46 {
+		t.Fatalf("spec rows %d, table %d; want 46", len(rows), len(All()))
 	}
 	seen := map[uint32]bool{}
 	for i, r := range rows {
@@ -142,7 +142,7 @@ func TestListMessages(t *testing.T) {
 	snap := model.Snapshot{}
 	for i := range All() {
 		e := &All()[i]
-		m := e.ListMessage()
+		m := e.ListMessage("GBP")
 		if apipb.ID(m) != ids[e.Platform] {
 			t.Errorf("0x%X: list message %T id %d", e.Key, m, apipb.ID(m))
 		}
@@ -164,6 +164,15 @@ func TestListMessages(t *testing.T) {
 		sm := e.StateMessage(e.State(&snap))
 		if e.Stateful() != (sm != nil) || (sm != nil && apipb.ID(sm) != stateIDs[e.Platform]) {
 			t.Errorf("0x%X: state message %T", e.Key, sm)
+		}
+	}
+}
+
+func TestListMessageUnit(t *testing.T) {
+	for _, cur := range []string{"GBP", "EUR"} {
+		m := ByKey(KeyPeakRate).ListMessage(cur).(*apipb.ListEntitiesNumberResponse)
+		if m.UnitOfMeasurement != cur+"/kWh" {
+			t.Errorf("%s: unit %q", cur, m.UnitOfMeasurement)
 		}
 	}
 }
@@ -221,6 +230,29 @@ func TestStates(t *testing.T) {
 			t.Errorf("0x%X: %+v, want %+v", k, got, w)
 		}
 	}
+	// The cost settings (SPEC §8.10.1).
+	set := time.Date(2026, 12, 2, 23, 30, 0, 0, time.UTC).Unix()
+	s = connected()
+	s.Settings.Tariff = model.Tariff{PeakRate: 0.3, PeakSet: true, OffPeakRate: 0.07, OffPeakSet: true,
+		RatesSetAt: set, OffPeakStart: 1380, OffPeakEnd: 300, Currency: "EUR", SixHourRule: true}
+	for k, w := range map[uint32]State{
+		KeyPeakRate: {Num: 0.3}, KeyOffPeakRate: {Num: 0.07}, KeyOffPeakStart: {Minute: 1380},
+		KeyOffPeakEnd: {Minute: 300}, KeyCurrency: {Text: "EUR"}, KeySixHourRule: {Bool: true},
+		KeyRatesLastSet: {Text: "2026-12-02T23:30:00Z"},
+	} {
+		if got := ByKey(k).State(&s); got != w {
+			t.Errorf("0x%X: %+v, want %+v", k, got, w)
+		}
+	}
+	// With the default tariff: the window and currency defaults, the rule off.
+	s = connected()
+	for k, w := range map[uint32]State{
+		KeyOffPeakStart: {Minute: 1410}, KeyOffPeakEnd: {Minute: 330}, KeyCurrency: {Text: "GBP"}, KeySixHourRule: {},
+	} {
+		if got := ByKey(k).State(&s); got != w {
+			t.Errorf("default 0x%X: %+v, want %+v", k, got, w)
+		}
+	}
 	// The §7.5 predicates: 7 is cable only, 9 adds vehicle, 3 is a mains fault.
 	for _, c := range []struct {
 		st                   uint8
@@ -239,7 +271,7 @@ func TestStates(t *testing.T) {
 
 // TestMissing checks the SPEC §9.5 missing-state rules.
 func TestMissing(t *testing.T) {
-	unset := []uint32{KeyNextDispatchStart, KeyNextDispatchEnd, KeyDispatchesLastReceived}
+	unset := []uint32{KeyNextDispatchStart, KeyNextDispatchEnd, KeyDispatchesLastReceived, KeyPeakRate, KeyOffPeakRate, KeyRatesLastSet}
 	disconnected := []uint32{KeyChargerState, KeyChargingCurrent, KeyMainsVoltage, KeyChargingPower, KeyMainsFrequency,
 		KeyCableConnected, KeyVehicleConnected, KeyChargingActive, KeyMainsFault, KeyFirmwareVersion,
 		KeyPilotCurrentLimit, KeyHardwareMaxCurrent, KeyWatchdogTimeout, KeyWatchdogCurrent}
@@ -343,6 +375,24 @@ func TestDecode(t *testing.T) {
 		{"time hour", &apipb.TimeCommandRequest{Key: KeyTimer2End, Hour: 24}, nil, KeyTimer2End, ErrInvalidValue},
 		{"time minute", &apipb.TimeCommandRequest{Key: KeyTimer2End, Minute: 60}, nil, KeyTimer2End, ErrInvalidValue},
 		{"time wrong key", &apipb.TimeCommandRequest{Key: KeyTotalEnergy}, nil, 0, ErrUnknownEntity},
+		{"F2_1 peak rate", &apipb.NumberCommandRequest{Key: KeyPeakRate, State: 0.3}, model.SetRate{Peak: true, Value: 0.3}, KeyPeakRate, nil},
+		{"F2_1 off-peak rate", &apipb.NumberCommandRequest{Key: KeyOffPeakRate, State: 0.07}, model.SetRate{Value: 0.07}, KeyOffPeakRate, nil},
+		{"F2_1 rate zero", &apipb.NumberCommandRequest{Key: KeyPeakRate}, model.SetRate{Peak: true}, KeyPeakRate, nil},
+		{"F2_1 rate max", &apipb.NumberCommandRequest{Key: KeyOffPeakRate, State: 10}, model.SetRate{Value: 10}, KeyOffPeakRate, nil},
+		{"F2_1 rate negative", &apipb.NumberCommandRequest{Key: KeyPeakRate, State: -0.01}, nil, KeyPeakRate, ErrInvalidValue},
+		{"F2_1 rate high", &apipb.NumberCommandRequest{Key: KeyPeakRate, State: 10.01}, nil, KeyPeakRate, ErrInvalidValue},
+		{"F2_1 rate NaN", &apipb.NumberCommandRequest{Key: KeyOffPeakRate, State: float32(math.NaN())}, nil, KeyOffPeakRate, ErrInvalidValue},
+		{"F2_1 rate Inf", &apipb.NumberCommandRequest{Key: KeyOffPeakRate, State: float32(math.Inf(1))}, nil, KeyOffPeakRate, ErrInvalidValue},
+		{"F2_1 off-peak start", &apipb.TimeCommandRequest{Key: KeyOffPeakStart, Hour: 23, Minute: 30}, model.SetOffPeakStart{Minute: 1410}, KeyOffPeakStart, nil},
+		{"F2_1 off-peak end", &apipb.TimeCommandRequest{Key: KeyOffPeakEnd, Hour: 5, Minute: 30}, model.SetOffPeakEnd{Minute: 330}, KeyOffPeakEnd, nil},
+		{"F2_1 off-peak hour", &apipb.TimeCommandRequest{Key: KeyOffPeakEnd, Hour: 24}, nil, KeyOffPeakEnd, ErrInvalidValue},
+		{"F2_1 currency", &apipb.SelectCommandRequest{Key: KeyCurrency, State: "EUR"}, model.SetCurrency{Code: "EUR"}, KeyCurrency, nil},
+		{"F2_1 currency lower case", &apipb.SelectCommandRequest{Key: KeyCurrency, State: "eur"}, nil, KeyCurrency, ErrInvalidValue},
+		{"F2_1 currency unknown", &apipb.SelectCommandRequest{Key: KeyCurrency, State: "XXX"}, nil, KeyCurrency, ErrInvalidValue},
+		{"F2_1 a mode sent to Currency", &apipb.SelectCommandRequest{Key: KeyCurrency, State: "On"}, nil, KeyCurrency, ErrInvalidValue},
+		{"F2_1 a currency sent to Charge Mode", &apipb.SelectCommandRequest{Key: KeyChargeMode, State: "EUR"}, nil, KeyChargeMode, ErrInvalidValue},
+		{"F2_1 six-hour rule on", &apipb.SwitchCommandRequest{Key: KeySixHourRule, State: true}, model.SetSixHourRule{On: true}, KeySixHourRule, nil},
+		{"F2_1 six-hour rule off", &apipb.SwitchCommandRequest{Key: KeySixHourRule}, model.SetSixHourRule{}, KeySixHourRule, nil},
 	} {
 		cmd, key, err := Decode(c.in)
 		if cmd != c.cmd || key != c.key || (c.err == nil) != (err == nil) || (c.err != nil && !errors.Is(err, c.err)) {
@@ -364,9 +414,9 @@ func TestDecode(t *testing.T) {
 		case Button:
 			m = &apipb.ButtonCommandRequest{Key: e.Key}
 		case Select:
-			m = &apipb.SelectCommandRequest{Key: e.Key, State: "Off"}
+			m = &apipb.SelectCommandRequest{Key: e.Key, State: e.Options[0]}
 		case Number:
-			m = &apipb.NumberCommandRequest{Key: e.Key, State: 100}
+			m = &apipb.NumberCommandRequest{Key: e.Key, State: e.Min}
 		default:
 			continue
 		}
@@ -386,7 +436,10 @@ func TestF1_17_NewEntities(t *testing.T) {
 			t.Errorf("0x%X: %+v, want platform %v", k, e, p)
 		}
 	}
-	dis := map[uint32]bool{KeyNextDispatchStart: true, KeyNextDispatchEnd: true, KeyDispatchWindows: true, KeyDispatchesLastReceived: true}
+	dis := map[uint32]bool{KeyNextDispatchStart: true, KeyNextDispatchEnd: true, KeyDispatchWindows: true, KeyDispatchesLastReceived: true,
+		// The cost settings (step 7.4) are disabled by default as well.
+		KeyPeakRate: true, KeyOffPeakRate: true, KeyOffPeakStart: true, KeyOffPeakEnd: true, KeyCurrency: true,
+		KeySixHourRule: true, KeyRatesLastSet: true}
 	seen := map[uint32]bool{}
 	for i := range All() {
 		e := &All()[i]
@@ -400,5 +453,21 @@ func TestF1_17_NewEntities(t *testing.T) {
 	}
 	if ByKey(KeyBoost).DisabledByDefault || ByKey(KeyChargeMode).DisabledByDefault {
 		t.Error("Boost or Charge Mode disabled by default")
+	}
+}
+
+func TestF2_12_SettingsEntities(t *testing.T) {
+	want := map[uint32]Platform{
+		KeyPeakRate: Number, KeyOffPeakRate: Number, KeyOffPeakStart: Time, KeyOffPeakEnd: Time,
+		KeyCurrency: Select, KeySixHourRule: Switch, KeyRatesLastSet: TextSensor,
+	}
+	for k, p := range want {
+		e := ByKey(k)
+		if e == nil || e.Platform != p || !e.DisabledByDefault {
+			t.Errorf("0x%X: %+v, want platform %v, disabled by default", k, e, p)
+		}
+	}
+	if o := ByKey(KeyCurrency).Options; len(o) != 11 || o[0] != "GBP" {
+		t.Errorf("currency options %q", o)
 	}
 }
