@@ -54,7 +54,11 @@ func FormatLogEntry(e model.LogEntry) string {
 	if flags == "" {
 		flags = "-"
 	}
-	return fmt.Sprintf("%s %.6f %s %s %s %s -", model.FormatTime(e.Start), e.KWh, band, rate, cost, flags)
+	confirmed := "-"
+	if e.Confirmed > 0 {
+		confirmed = model.FormatTime(e.Confirmed)
+	}
+	return fmt.Sprintf("%s %.6f %s %s %s %s %s", model.FormatTime(e.Start), e.KWh, band, rate, cost, flags, confirmed)
 }
 
 // ParseLogEntry parses one line. Fields after the seventh are ignored.
@@ -119,15 +123,27 @@ func ParseLogEntry(line string) (model.LogEntry, error) {
 			}
 		}
 	}
-	return e, nil // f[6], the confirmed field, is reserved and not checked
+	if f[6] != "-" {
+		ct, err := time.Parse(logTimeLayout, f[6])
+		if err != nil {
+			return e, fmt.Errorf("confirmed %q: %w", f[6], err)
+		}
+		cu := ct.Unix()
+		if cu < 1 || cu > model.MaxTime {
+			return e, fmt.Errorf("confirmed %q out of range", f[6])
+		}
+		e.Confirmed = cu
+	}
+	return e, nil
 }
 
-// BlockLogInfo is what ScanBlockLog found.
+// BlockLogInfo is what ScanBlockLog and ReadBlockLog found.
 type BlockLogInfo struct {
-	Entries   int   // valid entries
-	LastStart int64 // start of the last valid entry; 0 if none
-	Skipped   int   // unreadable or out-of-order lines
-	Truncated bool  // larger than config.BlockLogMaxBytes; the rest was not read
+	Entries     int   // valid entries
+	Unconfirmed int   // valid entries with Confirmed == 0
+	LastStart   int64 // start of the last valid entry; 0 if none
+	Skipped     int   // unreadable or out-of-order lines
+	Truncated   bool  // larger than sweepMaxBytes; the rest was not read
 }
 
 // logLine is one line read from the log. b includes the newline, if there is one.
@@ -187,21 +203,35 @@ func isComment(b []byte) bool {
 	return len(t) == 0 || t[0] == '#'
 }
 
-// ScanBlockLog reads the log as a stream. A missing file gives a zero result and no error.
+// ScanBlockLog reads the log as a stream without retaining entries. A missing file gives a zero
+// result and no error. It reads up to sweepMaxBytes so logs expanded past BlockLogMaxBytes by a
+// final append or confirmation timestamps are still read in full.
 func ScanBlockLog(path string) (BlockLogInfo, error) {
+	_, info, err := scanBlockLog(path, false)
+	return info, err
+}
+
+// ReadBlockLog reads all valid entries from the log as a stream. A missing file gives nil entries,
+// a zero info and no error.
+func ReadBlockLog(path string) ([]model.LogEntry, BlockLogInfo, error) {
+	return scanBlockLog(path, true)
+}
+
+func scanBlockLog(path string, keep bool) ([]model.LogEntry, BlockLogInfo, error) {
 	var info BlockLogInfo
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return info, nil
+		return nil, info, nil
 	}
 	if err != nil {
-		return info, err
+		return nil, info, err
 	}
 	defer f.Close()
 	if fi, err := f.Stat(); err == nil {
-		info.Truncated = fi.Size() > config.BlockLogMaxBytes
+		info.Truncated = fi.Size() > sweepMaxBytes
 	}
-	err = eachLine(f, config.BlockLogMaxBytes, func(l logLine) error {
+	var entries []model.LogEntry
+	err = eachLine(f, sweepMaxBytes, func(l logLine) error {
 		switch {
 		case l.long || l.torn:
 			info.Skipped++
@@ -213,11 +243,17 @@ func ScanBlockLog(path string) (BlockLogInfo, error) {
 				return nil
 			}
 			info.Entries++
+			if e.Confirmed == 0 {
+				info.Unconfirmed++
+			}
 			info.LastStart = e.Start
+			if keep {
+				entries = append(entries, e)
+			}
 		}
 		return nil
 	})
-	return info, err
+	return entries, info, err
 }
 
 // AppendBlockLog appends the entries in one write and fsyncs. It creates the file (0600, with the
@@ -274,37 +310,147 @@ func AppendBlockLog(path string, entries []model.LogEntry) error {
 	return nil
 }
 
-// SweepResult is what SweepBlockLog removed and kept.
-type SweepResult struct {
-	Expired    int   // entries with a start before the cut-off
-	Future     int   // entries with a start after the future limit
-	Unreadable int   // lines that do not parse, are too long, or repeat or precede an earlier start
-	Entries    int   // entries kept
-	LastStart  int64 // start of the last entry kept; 0 if none
+// ConfirmResult is what ConfirmBlockLog changed and kept.
+type ConfirmResult struct {
+	Updated int // entries newly changed from unconfirmed (-) to confirmed
+	Kept    int // total valid entries in the file
 }
 
-// SweepBlockLog removes entries whose start is before cutoff or after future, and unreadable lines,
-// by an atomic rewrite. Kept lines are copied unchanged. If there is nothing to remove it writes
-// nothing. It reads the whole file, also the part past config.BlockLogMaxBytes that the last append
-// before the "full" error may have written, so a full log shrinks again and no entry is lost. A file
-// more than twice that size was not written by AppendBlockLog and is left alone.
-func SweepBlockLog(path string, cutoff, future int64) (SweepResult, error) {
-	var res SweepResult
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
+// ConfirmBlockLog marks unconfirmed entries whose Start appears in confirmed with the given UTC
+// confirmation timestamp (clamped to max(ts, e.Start)) by an atomic rewrite. Already-confirmed
+// entries keep their original timestamp (idempotent). Comments, unreadable, out-of-order, torn and
+// oversized lines are copied unchanged. If nothing changes, no rewrite takes place.
+func ConfirmBlockLog(path string, confirmed map[int64]int64) (ConfirmResult, error) {
+	var res ConfirmResult
+	if len(confirmed) == 0 {
 		return res, nil
 	}
-	if err != nil {
+	for st, ts := range confirmed {
+		if st < 1 || st%blockSecs != 0 || st > model.MaxTime {
+			return res, fmt.Errorf("invalid block start %d", st)
+		}
+		if ts < 1 || ts > model.MaxTime {
+			return res, fmt.Errorf("invalid confirm time %d", ts)
+		}
+	}
+	f, err := openCheckedLog(path)
+	if errors.Is(err, os.ErrNotExist) || f == nil {
 		return res, err
 	}
 	defer f.Close()
-	if fi, err := f.Stat(); err != nil {
+
+	tmp, out, w, err := openRewriteTemp(path)
+	if err != nil {
 		return res, err
-	} else if fi.Size() > sweepMaxBytes {
-		return res, fmt.Errorf("half-hour log is larger than %d bytes; not rewritten", int64(sweepMaxBytes))
 	}
-	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileMode)
+	fail := func(err error) (ConfirmResult, error) {
+		out.Close()
+		os.Remove(tmp)
+		return ConfirmResult{}, err
+	}
+
+	r := bufio.NewReaderSize(io.LimitReader(f, sweepMaxBytes), config.BlockLogMaxLine+2)
+	var lastStart int64
+	for {
+		b, rerr := r.ReadSlice('\n')
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			// Copy oversized line chunk-by-chunk in bounded RAM without discarding bytes.
+			if _, werr := w.Write(b); werr != nil {
+				return fail(werr)
+			}
+			for errors.Is(rerr, bufio.ErrBufferFull) {
+				b, rerr = r.ReadSlice('\n')
+				if len(b) > 0 {
+					if _, werr := w.Write(b); werr != nil {
+						return fail(werr)
+					}
+				}
+			}
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				return fail(rerr)
+			}
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			continue
+		}
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			return fail(rerr)
+		}
+		eof := errors.Is(rerr, io.EOF)
+		if len(b) == 0 && eof {
+			break
+		}
+		hasNL := b[len(b)-1] == '\n'
+		lineLen := len(b)
+		if hasNL {
+			lineLen--
+		}
+		if (eof && !hasNL) || lineLen > config.BlockLogMaxLine || isComment(b) {
+			if _, werr := w.Write(b); werr != nil {
+				return fail(werr)
+			}
+			if eof {
+				break
+			}
+			continue
+		}
+		e, perr := ParseLogEntry(string(b))
+		if perr != nil || e.Start <= lastStart {
+			if _, werr := w.Write(b); werr != nil {
+				return fail(werr)
+			}
+			if eof {
+				break
+			}
+			continue
+		}
+		lastStart = e.Start
+		res.Kept++
+		if ts, ok := confirmed[e.Start]; ok && e.Confirmed == 0 {
+			e.Confirmed = max(ts, e.Start)
+			res.Updated++
+			if _, werr := io.WriteString(w, FormatLogEntry(e)+"\n"); werr != nil {
+				return fail(werr)
+			}
+		} else if _, werr := w.Write(b); werr != nil {
+			return fail(werr)
+		}
+		if eof {
+			break
+		}
+	}
+	if err := finishRewrite(out, w, tmp, path, res.Updated > 0); err != nil {
+		return ConfirmResult{}, err
+	}
+	return res, nil
+}
+
+// SweepResult is what SweepBlockLog removed and kept.
+type SweepResult struct {
+	Expired          int   // entries with a start before cutoffUnconfirmed (6 months)
+	ExpiredConfirmed int   // confirmed entries with Confirmed before cutoffConfirmed (3 months)
+	Future           int   // entries with a start after the future limit
+	Unreadable       int   // lines that do not parse, are too long, or repeat or precede an earlier start
+	Entries          int   // entries kept
+	Unconfirmed      int   // unconfirmed entries kept
+	LastStart        int64 // start of the last entry kept; 0 if none
+}
+
+// SweepBlockLog removes entries whose start is before cutoffUnconfirmed, confirmed entries whose
+// confirmation time is before cutoffConfirmed, entries after future, and unreadable lines, by an
+// atomic rewrite. Kept lines are copied unchanged. If there is nothing to remove it writes nothing.
+// It reads the whole file up to sweepMaxBytes (2 * BlockLogMaxBytes), so a full log shrinks again
+// and no entry is lost. A file larger than sweepMaxBytes was not written by the daemon and is left alone.
+func SweepBlockLog(path string, cutoffUnconfirmed, cutoffConfirmed, future int64) (SweepResult, error) {
+	var res SweepResult
+	f, err := openCheckedLog(path)
+	if errors.Is(err, os.ErrNotExist) || f == nil {
+		return res, err
+	}
+	defer f.Close()
+
+	tmp, out, w, err := openRewriteTemp(path)
 	if err != nil {
 		return res, err
 	}
@@ -313,10 +459,6 @@ func SweepBlockLog(path string, cutoff, future int64) (SweepResult, error) {
 		os.Remove(tmp)
 		return SweepResult{}, err
 	}
-	if err := out.Chmod(fileMode); err != nil {
-		return fail(err)
-	}
-	w := bufio.NewWriter(out)
 	err = eachLine(f, sweepMaxBytes, func(l logLine) error {
 		if l.long || l.torn {
 			res.Unreadable++
@@ -330,39 +472,90 @@ func SweepBlockLog(path string, cutoff, future int64) (SweepResult, error) {
 		switch {
 		case err != nil || e.Start <= res.LastStart:
 			res.Unreadable++
-		case e.Start < cutoff:
+		case e.Start < cutoffUnconfirmed:
 			res.Expired++
+		case e.Confirmed > 0 && e.Confirmed < cutoffConfirmed:
+			res.ExpiredConfirmed++
 		case e.Start > future:
 			res.Future++
 		default:
 			res.Entries++
+			if e.Confirmed == 0 {
+				res.Unconfirmed++
+			}
 			res.LastStart = e.Start
 			_, err := w.Write(l.b)
 			return err
 		}
 		return nil
 	})
-	if err == nil {
-		err = w.Flush()
-	}
 	if err != nil {
 		return fail(err)
 	}
-	if res.Expired+res.Future+res.Unreadable == 0 {
+	changed := res.Expired+res.ExpiredConfirmed+res.Future+res.Unreadable > 0
+	if err := finishRewrite(out, w, tmp, path, changed); err != nil {
+		return SweepResult{}, err
+	}
+	return res, nil
+}
+
+func openCheckedLog(path string) (*os.File, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if fi.Size() > sweepMaxBytes {
+		f.Close()
+		return nil, fmt.Errorf("half-hour log is larger than %d bytes; not rewritten", int64(sweepMaxBytes))
+	}
+	return f, nil
+}
+
+func openRewriteTemp(path string) (string, *os.File, *bufio.Writer, error) {
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fileMode)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	if err := out.Chmod(fileMode); err != nil {
 		out.Close()
 		os.Remove(tmp)
-		return res, nil
+		return "", nil, nil, err
+	}
+	return tmp, out, bufio.NewWriter(out), nil
+}
+
+func finishRewrite(out *os.File, w *bufio.Writer, tmp, path string, changed bool) error {
+	if err := w.Flush(); err != nil {
+		out.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if !changed {
+		out.Close()
+		os.Remove(tmp)
+		return nil
 	}
 	if err := out.Sync(); err != nil {
-		return fail(err)
+		out.Close()
+		os.Remove(tmp)
+		return err
 	}
 	if err := out.Close(); err != nil {
 		os.Remove(tmp)
-		return SweepResult{}, err
+		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp)
-		return SweepResult{}, err
+		return err
 	}
-	return res, syncDir(path)
+	return syncDir(path)
 }

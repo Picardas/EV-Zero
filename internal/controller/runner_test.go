@@ -1941,9 +1941,9 @@ func TestF2_10_SweepFromRunner(t *testing.T) {
 		{Start: old.Unix(), KWh: 1, OffPeak: true}, {Start: mid.Unix(), KWh: 1.5, OffPeak: true},
 		{Start: recent.Unix(), KWh: 2, OffPeak: true}})
 	var calls atomic.Int32
-	g.r.saver.sweepLog = func(p string, c, f int64) (state.SweepResult, error) {
+	g.r.saver.sweepLog = func(p string, c, _, f int64) (state.SweepResult, error) {
 		calls.Add(1)
-		return state.SweepBlockLog(p, c, f)
+		return state.SweepBlockLog(p, c, 0, f)
 	}
 	before := g.r.Latest().Cost
 	g.host.advanceBoot(10 * time.Minute)
@@ -1977,9 +1977,9 @@ func TestF2_10_SweepFromRunner(t *testing.T) {
 	// An untrusted clock never sweeps.
 	u := seededRig(t, "version=1\nmode=Off\n", nil)
 	var ucalls atomic.Int32
-	u.r.saver.sweepLog = func(p string, c, f int64) (state.SweepResult, error) {
+	u.r.saver.sweepLog = func(p string, c, _, f int64) (state.SweepResult, error) {
 		ucalls.Add(1)
-		return state.SweepBlockLog(p, c, f)
+		return state.SweepBlockLog(p, c, 0, f)
 	}
 	u.host.unsynced.Store(true)
 	u.start()
@@ -2038,7 +2038,7 @@ func TestF2_10_SweepDoesNotDelayReboot(t *testing.T) {
 	g := newRig(t, "")
 	entered, release := make(chan struct{}), make(chan struct{})
 	var block atomic.Bool
-	g.r.saver.sweepLog = func(string, int64, int64) (state.SweepResult, error) {
+	g.r.saver.sweepLog = func(string, int64, int64, int64) (state.SweepResult, error) {
 		if block.Load() {
 			close(entered)
 			<-release
@@ -2081,7 +2081,10 @@ func TestF2_10_SweepDoesNotDelayReboot(t *testing.T) {
 	// (b) A sweep that is still pending when the saver closes is not run.
 	s := newSaver(filepath.Join(t.TempDir(), "state"))
 	var n atomic.Int32
-	s.sweepLog = func(string, int64, int64) (state.SweepResult, error) { n.Add(1); return state.SweepResult{}, nil }
+	s.sweepLog = func(string, int64, int64, int64) (state.SweepResult, error) {
+		n.Add(1)
+		return state.SweepResult{}, nil
+	}
 	s.sweep(1, 2)
 	closed := make(chan struct{})
 	go func() { s.close(); close(closed) }()
@@ -2110,7 +2113,7 @@ func TestF2_10_SweepDoesNotDelayReboot(t *testing.T) {
 
 func TestF2_9_NothingLoggedWhileSweepDue(t *testing.T) {
 	s := newSaver(filepath.Join(t.TempDir(), "state"))
-	s.sweepLog = func(string, int64, int64) (state.SweepResult, error) {
+	s.sweepLog = func(string, int64, int64, int64) (state.SweepResult, error) {
 		return state.SweepResult{LastStart: 3000, Entries: 1}, nil
 	}
 	s.lastLogged, s.logEntries = 5000, 2

@@ -267,6 +267,18 @@ func ParseTime(s string) (int64, error) {
 	return u, nil
 }
 
+// ParseHalfHour parses an RFC 3339 timestamp that lands on an exact UTC half-hour (:00 or :30).
+func ParseHalfHour(s string) (int64, error) {
+	u, err := ParseTime(s)
+	if err != nil {
+		return 0, err
+	}
+	if u%int64(config.BlockLength/time.Second) != 0 {
+		return 0, errors.New("not a half-hour")
+	}
+	return u, nil
+}
+
 // String returns FormatTime(Start) + "/" + FormatTime(End).
 func (w Window) String() string { return FormatTime(w.Start) + "/" + FormatTime(w.End) }
 
@@ -374,6 +386,11 @@ type Snapshot struct {
 	PriceBand        Band
 	Unlogged         int // closed blocks not yet written to the half-hour log
 	LogEntries       int // entries in the half-hour log
+
+	// History backfill (SPEC §8.10.6).
+	UnconfirmedBlocks int
+	HasNextBackfill   bool
+	NextBackfill      BackfillBlock
 }
 
 // Block is the open half-hour block (SPEC §8.10.2). Start 0 means there is none.
@@ -405,6 +422,15 @@ type LogEntry struct {
 	Priced                               bool    // Rate and Cost are valid
 	Rate, Cost                           float64 // per kWh; cost rounded to 4 decimals
 	Standard, Dispatch, OverCap, Untimed bool    // flags s, d, c, u
+	Confirmed                            int64   // UTC Unix seconds when HA confirmed it; 0 unconfirmed
+}
+
+// BackfillBlock is one unconfirmed half-hour log entry together with the cumulative lifetime
+// totals immediately after that block closed (SPEC §8.10.6).
+type BackfillBlock struct {
+	Entry                 LogEntry
+	OffPeakKWh, PeakKWh   float64
+	OffPeakCost, PeakCost float64
 }
 
 // Command is a request to change state. Concrete types are listed below.
@@ -474,6 +500,10 @@ type ResetBridge struct{}
 // example "Home Assistant 192.0.2.10". Only the ESPHome API creates it, after the Noise handshake.
 type Reboot struct{ From string }
 
+// ConfirmBlocks marks half-hour log entries (by UTC Start Unix seconds) as confirmed by Home
+// Assistant (SPEC §8.10.6).
+type ConfirmBlocks struct{ Starts []int64 }
+
 func (SetMode) isCommand()              {}
 func (SetDispatches) isCommand()        {}
 func (SetBoost) isCommand()             {}
@@ -490,6 +520,7 @@ func (SetVoltageCorrection) isCommand() {}
 func (SetRandomStartDelay) isCommand()  {}
 func (ResetBridge) isCommand()          {}
 func (Reboot) isCommand()               {}
+func (ConfirmBlocks) isCommand()        {}
 
 // Controller is implemented by the controller Runner and consumed by the API and ctrl servers.
 type Controller interface {

@@ -570,7 +570,7 @@ type saver struct {
 	// last one that has run.
 	sweepCutoff, sweepFuture int64
 	sweeps, swept            uint64
-	sweepLog                 func(string, int64, int64) (state.SweepResult, error) // state.SweepBlockLog; a test hook
+	sweepLog                 func(string, int64, int64, int64) (state.SweepResult, error) // state.SweepBlockLog; a test hook
 }
 
 func newSaver(path string) *saver {
@@ -663,7 +663,7 @@ func (s *saver) loop() {
 			cutoff, future, seq := s.sweepCutoff, s.sweepFuture, s.sweeps
 			s.sweepCutoff = 0
 			s.mu.Unlock()
-			res, err := s.sweepLog(s.logPath, cutoff, future)
+			res, err := s.sweepLog(s.logPath, cutoff, 0, future)
 			switch {
 			case err != nil:
 				logx.Limitedf(logx.Warn, "half-hour log sweep failed: %v", err)
