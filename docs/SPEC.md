@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Version | 0.7 |
+| Version | 0.8 |
 | Status | Describes the implementation in this repository. Behaviour changes update this document in the same commit. |
 | Date | 2026-12-04 |
 
@@ -43,6 +43,7 @@ EO Charging.
 | D12 | Reboot from HA | A **Restart** button (key 0x1060, as ESPHome's restart button) reboots the Pi, so neither SSH nor the breaker is needed. The daemon stays unprivileged: it creates a request file, and a path-activated helper unit with `SuccessAction=reboot` has systemd reboot cleanly (§8.8). No polkit, no sudo, no setuid. The charge stops first. No "restart service only" button. |
 | D13 | Smart mode and Boost | A fourth mode, **Smart**, supplies power inside dispatch windows that Home Assistant passes on through an ESPHome action: at most 16, saved in the state file, each used once. With no current or future window it is Timer mode; with an untrusted clock it follows D11. A **Boost** switch supplies power now in Timer and Smart; it is never saved and ends by itself (§8.9). |
 | D14 | Charging cost | Energy is also recorded in UTC half-hour blocks. Each block is off-peak or peak (the standard window, the dispatch windows held, an optional six-hour rule) and priced with two rates held on the charger. Totals are kept in the state file and one line per block in a log kept for 6 months (§8.10). Cost never affects charging: the six-hour rule only prices energy. An estimate, not a bill. |
+| D15 | History backfill | EV-Zero maintains an oldest-first queue of unconfirmed `halfhour.log` blocks paired with cumulative lifetime totals (`OffPeakKWh`, `PeakKWh`, `OffPeakCost`, `PeakCost`), exposed over the existing ESPHome API via **Unconfirmed Blocks** (`0x2027`) and **Next Backfill Block** (`0x2028`), and confirmed back via action `confirm_blocks` (`0x5002`) only after Home Assistant persists them via its built-in `recorder` WebSocket API into dedicated external statistics (`ev_zero:*`) using `tools/ev_zero_backfill.py` (stdlib Python 3 only; no custom integration). Confirmed log entries expire 3 calendar months after confirmation; unconfirmed entries still expire at 6 calendar months from block start. Passive accounting never affects charging. |
 
 ### 0.2 Scope
 
@@ -1006,7 +1007,7 @@ The log is `halfhour.log` in the directory of the state file, mode 0600, owner a
 
 ```
 # ev-zero half-hour log v1: start kwh band rate cost flags confirmed
-2026-12-02T23:30:00Z 3.712345 off-peak 0.0700 0.2599 s -
+2026-12-02T23:30:00Z 3.712345 off-peak 0.0700 0.2599 s 2026-12-02T23:35:00Z
 2026-12-03T00:00:00Z 3.700000 off-peak 0.0700 0.2590 sd -
 2026-12-03T14:00:00Z 1.200000 peak 0.3000 0.3600 - -
 2026-12-03T14:30:00Z 0.500000 peak - - - -
@@ -1020,12 +1021,14 @@ The log is `halfhour.log` in the directory of the state file, mode 0600, owner a
 | rate | `%.4f` (0..10), or `-` | Rate applied, per kWh; `-` if the block closed before both rates were set |
 | cost | `%.4f` (0..1e7), or `-` | kwh × rate rounded to 4 decimals; `-` exactly when rate is `-` |
 | flags | letters from `s`, `d`, `c`, `u` in that order, or `-` | `s` in the standard window, `d` touched by a dispatch window, `c` over the six-hour cap, `u` holds untimed energy |
-| confirmed | `-` | Reserved for FEAT 3 |
+| confirmed | `2006-01-02T15:04:05Z` UTC or `-` | Time Home Assistant confirmed storing the block (`1..MaxTime`, clamped to `>= start`); `-` while unconfirmed |
 
 Reading rules: lines starting with `#` and blank lines are ignored. A line needs at least 7 fields; further
 fields are ignored. A line longer than 128 bytes, one that does not parse, or one whose start is not later
-than the previous entry's is skipped and counted. Reading stops at 4 MiB. The longest valid line is 73
-bytes.
+than the previous entry's is skipped and counted. The longest valid line is 92 bytes (still within the 128-byte
+limit). `AppendBlockLog` stops accepting new writes at 4 MiB, whereas `ReadBlockLog`, `ScanBlockLog`,
+`ConfirmBlockLog` and `SweepBlockLog` read up to 8 MiB (`2 * BlockLogMaxBytes`) so a file grown slightly past
+4 MiB by a final append or confirmation timestamp expansion stays readable until the next sweep.
 
 - **Order on a block close.** The closed block joins a list of at most 8 "unlogged" blocks and the state
   is saved at once: the totals, the counter, the open block and the unlogged blocks go into the state
@@ -1039,19 +1042,28 @@ bytes.
   failed append does not by itself cause a save.
 - A log that does not end in a newline gets one before the next append, so a torn line cannot swallow a
   good one.
+- **Coalesced confirmation persistence (`ConfirmBlockLog`).** Accepted `ConfirmBlocks` requests immediately
+  advance the in-memory backfill queue (§8.10.6) and coalesce `halfhour.log` confirmation rewrites on the
+  writer goroutine: flushed after `ConfirmFlushDelay` (5 s) of quiet, or `ConfirmFlushMaxWait` (30 s) since
+  the first pending confirmation, or `ConfirmFlushBatch` (16) pending confirmations; also flushed immediately
+  before any retention sweep, before a requested reboot (`waitWritten`), and at most once on clean shutdown
+  (`saver.close`). Rewriting uses bounded streaming (chunk-copying lines longer than 128 bytes verbatim in
+  O(128 B) RAM), keeps existing confirmation timestamps unchanged (idempotent), writes atomically (0600 temp
+  file + `fsync` + `rename` + `syncDir`), and skips rewriting when no entry changed. On write error, pending
+  confirmations are retained and retried after a fresh 5 s cooldown without spinning on sweeps or shutdown.
 - **Retention.** At the first tick with a trusted clock after start, then every 24 h, and when a block
-  start in the future was found (§8.10.2), entries whose start is more than **6 calendar months** before
-  now (the same date and time six months back: 181 to 184 days) are removed: the kept lines are copied
-  unchanged to
-  a temp file, which is fsynced and renamed over the log. Unreadable lines, repeated starts and entries
-  dated more than a day in the future are dropped at that point; in the sweep that follows a block start
-  in the future (§8.10.2), every entry that starts at or after the current half-hour is dropped. If
-  nothing is to be removed, nothing is written. The totals are not changed. The sweep reads the whole
-  log, also what the last append wrote past 4 MiB, so a full log shrinks again without losing an entry;
-  a file of more than 8 MiB is not the daemon's and is left alone, with a warning. The sweep runs on the writer
-  goroutine: a state save or a reboot (§8.8) requested during it waits for it, at most one rewrite of the
-  log (4 MiB). While a sweep is waiting or running, no block is taken as written to the log; that is
-  decided again when it has run. A sweep still waiting when the daemon stops is not run.
+  start in the future was found (§8.10.2), entries whose `start` is more than **6 calendar months** before
+  now (`now.AddDate(0, -6, 0)` — hard cap even if unconfirmed or confirmed late) **or** confirmed entries
+  whose `confirmed` timestamp is more than **3 calendar months** before now (`now.AddDate(0, -3, 0)`) are
+  removed: the kept lines are copied unchanged to a temp file, which is fsynced and renamed over the log.
+  Unreadable lines, repeated starts and entries dated more than a day in the future are dropped at that point;
+  in the sweep that follows a block start in the future (§8.10.2), every entry that starts at or after the
+  current half-hour is dropped. If nothing is to be removed, nothing is written. The totals are not changed.
+  The sweep reads up to 8 MiB; a file larger than 8 MiB is not the daemon's and is left alone, with a
+  warning. Any pending confirmation flush runs before the sweep (skipping the sweep on confirm flush error);
+  after a successful sweep, the in-memory backfill queue is filtered in place (`start >= cutoff && start <= future`).
+  A state save or reboot requested during a sweep waits only for pending state writes and pending confirmations,
+  not the sweep itself. A sweep still waiting when the daemon stops is not run.
 - Writes to the SD card while charging: one append and one extra state save per half-hour.
 
 #### 8.10.5 Reporting
@@ -1063,6 +1075,49 @@ bytes.
   open block's part at the current band's rate (the peak rate if the band is unknown). Missing until both
   rates are set, and for the rest of a session in which a block closed without a cost. Not saved.
 - Recording does not depend on Home Assistant or the network.
+
+#### 8.10.6 History backfill
+
+After a Home Assistant outage or restart, missed half-hour blocks are delivered one by one without adding a
+custom Home Assistant integration or touching `proto/api_subset.proto`:
+
+- **Queue initialization & updates.** At start-up, `New` calls `ReadBlockLog` once (up to 8 MiB) and
+  computes the cumulative lifetime totals immediately after every unconfirmed block by walking backwards from
+  `CostState` minus any `Unlogged` blocks newer than `halfhour.log`. The parsed `LogEntry` slice is released
+  immediately after building the in-memory queue (`s.queue`), keeping daemon heap footprint flat within the
+  Pi Zero W memory budget (§2.4). Whenever `saver.writeAll` appends newly closed blocks, `appendBackfillBlocks`
+  appends them to `s.queue` using the exact lifetime totals at close. When `TakeSweep` handles future-dated
+  entries (§8.10.2), `dropAfter` truncates future blocks synchronously from `s.queue`, and `saver.loop` filters
+  `s.queue` in place on sweep completion so deleted future entries never shift earlier cumulative sums.
+- **Wire payload (`0x2027`, `0x2028`).** **Unconfirmed Blocks** (`0x2027`) always reports the integer length
+  of the queue (`0` when empty). **Next Backfill Block** (`0x2028`) renders the oldest unconfirmed block as a
+  single space-separated line (max 146 bytes, well within Home Assistant's 255-byte text state limit):
+  `v1 <start> <kwh> <band> <rate> <cost> <flags> <sum_op_kwh> <sum_pk_kwh> <sum_op_cost> <sum_pk_cost> <currency>`
+  (empty currency defaults to `GBP`). While the queue is empty **or** the clock is not trusted (§8.1.1),
+  **Next Backfill Block** reports `missing_state`.
+- **Confirmation gating & idempotency.** A confirmation arrives via ESPHome action `confirm_blocks` (`0x5002`,
+  §9.6.2) or control socket `confirm` (§10). While the clock is not trusted, `Runner.handle` refuses
+  confirmation (`ErrClockUntrusted`, WRN `"backfill confirmation deferred: clock not trusted"`) so fake
+  timestamps never corrupt the 3-month retention clock. Accepted confirmations record `confirmed = max(wall, block.Start)`
+  in `pendingConfirms` (idempotent on duplicate or out-of-order starts) and immediately push the next oldest
+  block (or `missing_state`) on the post-command tick.
+- **Home Assistant import (`tools/ev_zero_backfill.py`).** Uses Python 3 standard library only (zero third-party
+  packages). Reads the Home Assistant Long-Lived Access Token from `EV_ZERO_HA_TOKEN` or `--token-file`
+  (default `/config/secrets.yaml`, key `ev_zero_ha_token`, refusing missing keys in YAML files without raw
+  fallback). Connects to `/api/websocket` (`ws://` or `wss://`), queries `recorder/statistics_during_period`
+  using a 3-day-overlap window (`hour_start.replace(day=1, hour=0) - 3 days`, then `period="month"` if empty)
+  to insert an initial `hour_start - 1h` baseline point only when no prior statistics exist, and writes the
+  block cumulative sums into dedicated external statistics via `recorder/import_statistics` with HA Core
+  2026.11 metadata (`has_sum: true`, `mean_type: 0`, `unit_class: "energy"` for kWh or `null` for currency):
+  - `<source>:off_peak_energy` / `<source>:peak_energy` (`source` default `ev_zero`, validated `^[a-z0-9_]+$` and `!= "recorder"`),
+  - `<source>:off_peak_cost` / `<source>:peak_cost` (written only for priced blocks).
+  Two half-hours inside the same UTC hour (`HH:00` and `HH:30`) import to the same `HH:00:00Z` row (`:30`
+  overwriting `:00` with the cumulative total after `:30`), merging cleanly without double counting. Only
+  after `recorder/statistics_during_period` confirms the async `ImportStatisticsTask` persisted every target
+  statistic within rounding tolerance does the script print `<start>` and exit `0`, triggering
+  `esphome.ev_zero_confirm_blocks` in the automation. Dashboard cost charts (`docs/dashboard.md`)
+  read `ev_zero:*` rather than the live `sensor.eo_mini_pro_2_*` totals so reconnect spikes and double
+  counting cannot occur.
 
 ---
 
@@ -1165,12 +1220,14 @@ hand-maintained ID table.
 - **Missing because the record is too short:**
   - watchdog_* and hardware_max_current when it is shorter than 66;
   - charging_current and charging_power when it is shorter than 76.
-- **Never missing:** the energy totals, off-peak_energy and peak_energy, rs485_errors, controller_connected, clock_synced,
-  start_delay_remaining, status and the other config entities, boost and dispatch_windows.
+- **Never missing:** the energy totals, off-peak_energy and peak_energy, unconfirmed_blocks, rs485_errors,
+  controller_connected, clock_synced, start_delay_remaining, status and the other config entities, boost
+  and dispatch_windows.
 - **Missing when there is nothing to show:** next_dispatch_start and next_dispatch_end with no window held;
   dispatches_last_received until a list arrives after a start; peak_rate and off-peak_rate until set;
   rates_last_set while unknown; off-peak_cost and peak_cost until both rates are set; session_cost while it
-  is unknown (§8.10.5); price_band while the clock is not trusted.
+  is unknown (§8.10.5); price_band while the clock is not trusted; next_backfill_block when the queue is
+  empty or while the clock is not trusted (§8.10.6).
 
 ### 9.6 Entities
 
@@ -1270,30 +1327,42 @@ sensors, so Status only changes when the situation does (or each minute of a sta
 
 #### 9.6.2 Actions
 
-EV-Zero offers one ESPHome user-defined action. It is listed in ListEntities (message 41) after the
+EV-Zero offers two ESPHome user-defined actions. They are listed in ListEntities (message 41) after the
 entities and before ListEntitiesDone, and called with ExecuteServiceRequest (42). API 1.10 has no reply to
 an action call.
 
 | Key | Name | Arguments (in order) | Home Assistant action |
 |---|---|---|---|
 | 0x5001 | `set_dispatches` | `starts`: STRING_ARRAY; `ends`: STRING_ARRAY | `esphome.ev_zero_set_dispatches` |
+| 0x5002 | `confirm_blocks` | `starts`: STRING_ARRAY | `esphome.ev_zero_confirm_blocks` |
 
-`starts[i]` and `ends[i]` are the start and end of window i, as RFC 3339 timestamps with a UTC offset
-(`2026-12-02T23:30:00+00:00` or `…Z`; fractional seconds are accepted and dropped). Two empty arrays clear
-the list. A call is checked in this order and rejected whole at the first failure:
+Unknown keys (`!= 0x5001` and `!= 0x5002`) log DBG `"ignoring ESPHome action with unknown key 0x%X"` and
+do nothing else.
 
-1. the key is 0x5001 (otherwise: DBG "ignoring ESPHome action with unknown key 0x%X", nothing else);
-2. there are exactly two arguments, and neither carries a value of another type (a bool, a number, a
-   single string or another kind of array);
-3. `starts` and `ends` have the same length;
-4. at most 16 windows, counted as received;
-5. every timestamp is at most 40 bytes, parses, and is not after `9999-12-31T23:59:59Z`;
-6. every end is after its start;
-7. no window is longer than 24 h.
+- **`set_dispatches` (`0x5001`):** `starts[i]` and `ends[i]` are the start and end of window i, as RFC 3339
+  timestamps with a UTC offset (`2026-12-02T23:30:00+00:00` or `…Z`; fractional seconds are accepted and
+  dropped). Two empty arrays clear the list. A call is checked in this order and rejected whole at the first failure:
+  1. there are exactly two arguments, and neither carries a value of another type (a bool, a number, a
+     single string or another kind of array);
+  2. `starts` and `ends` have the same length;
+  3. at most 16 windows, counted as received;
+  4. every timestamp is at most 40 bytes, parses, and is not after `9999-12-31T23:59:59Z`;
+  5. every end is after its start;
+  6. no window is longer than 24 h.
 
-A rejected call logs WRN "dispatch list rejected: <reason> (the list held is kept)" and changes nothing.
-The reason names the rule and the window number, never the text received. An accepted call is handled as
-in §8.9.1.
+  A rejected call logs WRN `"dispatch list rejected: <reason> (the list held is kept)"` and changes nothing.
+  The reason names the rule and the window number, never the text received. An accepted call is handled as
+  in §8.9.1.
+
+- **`confirm_blocks` (`0x5002`):** `starts[i]` is the start timestamp of one closed half-hour block (`:00` or
+  `:30` UTC). A call is checked in this order and rejected whole at the first failure:
+  1. there is exactly one argument, non-nil, carrying `STRING_ARRAY` only (no other scalar or array field);
+  2. `1 <= len(starts) <= 64`, counted as received;
+  3. every entry is at most 40 bytes, parses as RFC 3339 in `1..MaxTime`, and lands on an exact half-hour (`% 1800 == 0`).
+
+  Valid starts are deduplicated and sorted ascending. A rejected call logs WRN
+  `"backfill confirmation rejected: <reason>"` and changes nothing. When passed to the controller, confirmation
+  requires a trusted wall clock (§8.10.6; otherwise INF `"Home Assistant command rejected: clock is not trusted"`).
 
 ### 9.7 DeviceInfoResponse
 
@@ -1374,6 +1443,8 @@ With the `mac=` record present, HA auto-discovers the device and follows IP chan
 | `dispatch START/END [START/END …]` | Replaces the list (§8.9.1): `OK dispatches set (N held)`, N being the windows held afterwards. `START` and `END` are RFC 3339 with an offset. An invalid list gives `ERR invalid dispatch list: <reason>` with the reasons of §9.6.2 and logs the same WRN. A request line may be at most 254 bytes, which holds 5 windows in the `…Z` form; a `dispatch` line that fills the 255-byte buffer gives `ERR dispatch request too long (at most 254 bytes: 5 windows)` and changes nothing. |
 | Other `boost` forms | `ERR usage: boost on\|off` |
 | Other `dispatch` forms, including a pair that does not parse | `ERR usage: dispatch clear \| dispatch START/END [START/END ...]` |
+| `confirm START [START …]` | Marks closed half-hour blocks as confirmed (§8.10.6): `OK confirmed (N unconfirmed remaining)`. Rejects requests >= 255 bytes (`ERR confirm request too long (at most 254 bytes)`), > 64 arguments (`ERR too many blocks (at most 64)`), bad timestamps (`ERR bad half-hour ...`), or untrusted clock (`ERR clock is not trusted`). |
+| `confirm` (no arguments) | `ERR usage: confirm START [START ...]` |
 | `mock plug\|unplug\|charge\|full\|fault\|clear\|offline\|online` | **Only with `--mock`**: drives the simulated board |
 | `mock sync\|unsync\|clock=<RFC 3339>\|clock=real` | **Only with `--mock`**: drives the simulated clock (§13.3) |
 | Other `mock` forms | `ERR usage: mock plug\|unplug\|charge\|full\|fault\|clear\|offline\|online\|sync\|unsync\|clock=<time>\|clock=real` |
@@ -1428,6 +1499,7 @@ cost_off_peak:      -
 cost_peak:          -
 session_cost:       -
 halfhour_log:       0 entries, 0 waiting
+backfill_pending:   0
 ```
 
 - `clock_synced` reports clock **trust** (§8.1.1), not the raw adjtimex state.
@@ -1437,11 +1509,12 @@ halfhour_log:       0 entries, 0 waiting
 - The lines after `api_sessions` are Smart mode's (§8.9): `boost` (`on` or `off`), `smart_plan` (`-`
   outside Smart mode; otherwise `waiting for clock`, `timer fallback` or `dispatch list`), the number of
   windows held, when a valid list last arrived, and one `dispatch_N` line per window as `START/END`.
-- The last fourteen lines are the charging cost's (§8.10): the two rates (`not set` until set) and when
-  they were last set, the standard off-peak window, the six-hour rule (`off`, or `on` with the time
+- The last fifteen lines are the charging cost and backfill status (§8.10): the two rates (`not set` until set)
+  and when they were last set, the standard off-peak window, the six-hour rule (`off`, or `on` with the time
   counted and the counting day as yyyymmdd), the price band now, the open half-hour block (`none`, or its
   start and energy), the off-peak, peak and untimed energy, the two cost totals and the session cost
-  (`-` while unknown), and the half-hour log's entries and closed blocks waiting to be written.
+  (`-` while unknown), the half-hour log's entries and closed blocks waiting to be written, and
+  `backfill_pending` (`0`, or `N (oldest YYYY-MM-DDThh:mm:ssZ)`).
 
 ---
 
@@ -1903,17 +1976,17 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 | eoproto | Checksums. Every frame in `mcu-frames.json`, including the discover reply. Lowercase-hex rejection, garbage resync, records of length below 66, 66 and 76, non-hex fields, unknown states, amps↔duty for 0..40 A. |
 | controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. Smart mode (§8.9): window truth table, fallback equal to Timer tick for tick, no delay on dispatch starts, hold-off, untrusted clock, one-shot windows, list saved only on change, list ignored outside Smart. Boost: each end condition, refusal in Off and On, not saved. Charging cost (§8.10): split at the half-hour, 46 and 50 block days, the band table, the dispatch mark, the six-hour rule (with uneven ticks), the same result in every mode, no rates, untimed energy, clock steps, a block start in the future, the sum of §8.10.2 on every tick, Session Cost, and the six-hour rule leaving the duty unchanged tick for tick. Half-hour log: one append per block, none when idle; state first, then the log; a failed append causes no save; an entry missed by a power cut is written once after the restart; the sweep, which does not delay a reboot's state write beyond one rewrite and is not run at shutdown; a block start in the future clears the waiting list and the log from the same half-hour. |
 | state | Round-trip. Loading `state-file-example.txt`. Invalid fields, truncation, CRLF. Clock record: absent, valid, partial, invalid, floored to seconds, not written without a valid record. Tariff keys. Cost keys: round trip, rounding when read, invalid and partial groups. |
-| state (half-hour log, §8.10.4) | Line format round trip and every invalid form; scan of missing, torn, long and out-of-order lines; append creating the file, after a torn line, at the size limit; retention at the 6-month boundary with kept lines unchanged and no write when nothing is due; future-dated and repeated lines removed. |
+| state (half-hour log, §8.10.4) | Line format round trip (including confirmed column) and every invalid form; scan and read of missing, torn, long and out-of-order lines up to 8 MiB; append creating the file, after a torn line, at the size limit; `ConfirmBlockLog` monotonic/idempotent updates and streaming of oversized lines; retention at 3-month confirmed and 6-month hard bounds with kept lines unchanged and no write when nothing is due; future-dated and repeated lines removed. |
 | state (identity, §8.6.1) | Format and parse round-trip; CRLF, blank lines and unknown keys ignored; another `version` read with a warning; invalid, multicast and all-zero `wlan_mac` dropped with a warning; atomic 0600 save; a missing file is silent. |
 | sysinfo (MAC) | wlan0's permanent address from `ETHTOOL_GPERMADDR`, else sysfs with `addr_assign_type` 0; a current, randomised address is not reported as permanent; missing interfaces. |
 | cmd/ev-zero (MAC, §9.7) | Resolution order permanent → saved → current → eth0 → none; only a permanent address is saved; a changed permanent address logs the WRN and is saved; with no MAC, port 6053 accepts and closes connections until one is found, then serves; the address in use never changes mid-run; `--mock` leaves the identity file alone. |
 | esphome/noise | Deterministic vector byte for byte (injected RNG). Interop with a flynn/noise initiator. Reject bytes. |
 | esphome/server | Each message type. Unknown-field tolerance. Oversize frames. Session and handshake limits. Backoff. Keepalive ping and close, using a fake clock. Log forwarding: level filtering, missed-line buffer (fills only while no subscriber is connected; replay order; timestamp prefix; drop summary; no duplicates across reconnects; byte and line caps). |
-| esphome/entities | 52 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. The Dis column. The set_dispatches action: listing, decoding, every invalid form of §9.6.2. Cost entities: units, classes, missing until both rates are set. |
+| esphome/entities | 54 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. The Dis column. Both actions (`set_dispatches` and `confirm_blocks`): listing, decoding, every invalid form of §9.6.2. Cost entities: units, classes, missing until both rates are set. Backfill entities: `0x2027`, `0x2028`, `FormatBackfillPayload`. |
 | esphome/server (reboot) | A Restart press from a Noise client reaches the controller as Reboot naming the client IP, and pushes nothing |
 | controller (reboot, §8.8) | With an injected Rebooter, never a real one: strict order (duty-0 tick sent and logged, then save, then request); repeat presses ignored while pending; request error lifts the hold; 60 s timeout withdraws the request and lifts the hold; never after shutdown has begun; uptime guard; no Rebooter; board offline. The hold forces 0 at once and keeps a pending start delay. |
 | reboot | Request creates a 0600 file, accepts an existing one, does not follow a symlink; Cancel tolerates a missing file |
-| ctrl | Every request and reply in `ctrl-socket-transcript.txt`. CLI exit codes. `reboot` is an unknown command. Smart, Boost and dispatch requests; `status` prints the list. The cost lines of `status`. |
+| ctrl | Every request and reply in `ctrl-socket-transcript.txt`. CLI exit codes. `reboot` is an unknown command. Smart, Boost, dispatch and `confirm` requests; `status` prints the list, cost lines and `backfill_pending`. |
 
 ### 13.2 Fuzzing (`make fuzz`, run in CI for a short time)
 
@@ -1921,7 +1994,7 @@ Fuzz targets:
 - `FuzzReply`: eoproto reply validation and record parsing;
 - `FuzzFrame`: ESPHome frame and Noise layer, before and after the handshake;
 - `FuzzMessage`: dispatch of decrypted protobuf;
-- `FuzzDecodeAction`: the set_dispatches arguments (§9.6.2);
+- `FuzzDecodeAction`: `set_dispatches` and `confirm_blocks` arguments (§9.6.2);
 - `FuzzStateFile`;
 - `FuzzIdentityFile`: the identity file parser (§8.6.1);
 - `FuzzBlockLogLine`: the half-hour log line parser (§8.10.4);
@@ -1933,7 +2006,7 @@ None of them may panic, and none may allocate without bound.
 
 The tests start the daemon in-process with the mock backend on `127.0.0.1:0`. A Go test client (a flynn/noise
 initiator) runs:
-- handshake, Hello, DeviceInfo, ListEntities (all 52 and the action checked), subscribe;
+- handshake, Hello, DeviceInfo, ListEntities (all 54 entities and both actions checked), subscribe;
 - every command, asserting the state pushes and the persisted state;
 - the plaintext probe, a wrong key, an oversize frame, a 4th session;
 - log streaming: subscribe, receive live lines; disconnect, trigger events, reconnect, receive them replayed once;
@@ -1948,13 +2021,15 @@ initiator) runs:
   `daemon --mock --mock-fresh-boot` starts unsynced with a new boot id and uptime 0, so the boot grace and
   fail-open of §8.1.1 can be exercised. Without these the mock uses the host's clock unchanged. With them:
   Smart mode following a window, falling back to the timers when it ends, and Boost.
-- a mock daemon charging across a half-hour boundary writes the block to the half-hour log (§8.10.4);
+- a mock daemon charging across a half-hour boundary writes the block to the half-hour log (§8.10.4),
+  exposes backfill entities (§8.10.6), accepts `confirm`, and flushes confirmations before stop;
 
-`make interop` runs the same flow with the **independent** Python client in `tools/esphome_client.py`. It shares
-no code with EV-Zero. It also checks the action's listing, sends a dispatch list, an invalid one and an empty one,
-and switches Boost. It sets a rate, and checks that a cost sensor is missing and an energy sensor is not before both rates are set. It never presses a button, because it may be pointed
-at a real charger. An optional extra run uses the real
-`aioesphomeapi==46.25.0`, in a venv.
+`make interop` runs the same flow with the **independent** Python client in `tools/esphome_client.py` (checking
+all 54 entities, both actions, `set_dispatches`, `confirm_blocks`, Boost and cost entities; never pressing a
+button because it may be pointed at a real charger), followed by `tools/test_ev_zero_backfill.py` against a
+compiled mock daemon and a strict mock Home Assistant 2026.11 WebSocket recorder server (unit tests, RFC 6455
+framing, overnight outage merge, crash-before-confirm idempotent retry, second outage with zero replay, failed
+import non-confirmation, and 3m/6m retention). An optional extra run uses `aioesphomeapi==46.25.0`, in a venv.
 
 **Shell harnesses** (`make test-scripts`; addresses are RFC 5737 documentation addresses and MACs are
 `02:00:00:00:00:0x` placeholders):
@@ -2041,7 +2116,7 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | # | Test | Pass if |
 |---|---|---|
 | 1 | `ev-zero probe`, with nothing else using the board | Full 76-char record decoded; values plausible. Pilot duty shows 100 % at idle. |
-| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 52 entities, defaults as in §8.2, RSS within the §2.4 budget |
+| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 54 entities, defaults as in §8.2, RSS within the §2.4 budget |
 | 3 | `ev-zero status` while idle for 10 min | `rs485_errors` stable, no reconnects, no SIGSYS in the journal |
 | 4 | Set mode On with the car plugged in | State 12; `charge_duty` 0x215; about 32 A; power and energy accrue. Switching Off brings the current below 1 A within 10 s. |
 | 5 | `systemctl stop ev-zero` mid-charge | Current below 1 A within 10 s; journal shows "board confirmed duty 0" |

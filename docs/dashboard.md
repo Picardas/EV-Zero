@@ -114,7 +114,9 @@ The **Dispatch plan** block only shows in Smart mode and needs **Dispatch Window
 
 ## Charging cost charts
 
-Needs the cost entities enabled; see [Charging cost](charging-cost.md).
+These charts use the external statistics written by [History backfill](charging-cost.md#history-backfill) (`ev_zero:*`), so charging during a Wi-Fi or Home Assistant outage shows on the right days and hours without reconnect spikes. Do **not** mix `ev_zero:*` with the live `sensor.eo_mini_pro_2_*` off-peak/peak sensors in the same card, so blocks are never counted twice. (`sensor.eo_mini_pro_2_total_energy` in the main card above remains the live lifetime meter.)
+
+Needs the **Session Cost**, **Price Band**, and **Next Backfill Block** entities enabled, plus the backfill automation; see [Charging cost](charging-cost.md).
 
 ```yaml
 type: vertical-stack
@@ -132,9 +134,9 @@ cards:
   - type: statistics-graph
     title: Charging energy per day
     entities:
-      - entity: sensor.eo_mini_pro_2_off_peak_energy
+      - entity: ev_zero:off_peak_energy
         name: Off-peak
-      - entity: sensor.eo_mini_pro_2_peak_energy
+      - entity: ev_zero:peak_energy
         name: Peak
     stat_types:
       - change
@@ -144,9 +146,9 @@ cards:
   - type: statistics-graph
     title: Charging cost per day
     entities:
-      - entity: sensor.eo_mini_pro_2_off_peak_cost
+      - entity: ev_zero:off_peak_cost
         name: Off-peak
-      - entity: sensor.eo_mini_pro_2_peak_cost
+      - entity: ev_zero:peak_cost
         name: Peak
     stat_types:
       - change
