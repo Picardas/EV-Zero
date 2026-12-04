@@ -255,7 +255,11 @@ func (s *Server) action(ctx context.Context, r *apipb.ExecuteServiceRequest) {
 		logx.Debugf("ignoring ESPHome action with unknown key 0x%X", r.Key)
 		return
 	case err != nil:
-		logx.Warnf("dispatch list rejected: %v (the list held is kept)", err)
+		if r.GetKey() == entities.KeyConfirmBlocks {
+			logx.Warnf("backfill confirmation rejected: %v", err)
+		} else {
+			logx.Warnf("dispatch list rejected: %v (the list held is kept)", err)
+		}
 		return
 	}
 	cctx, cancel := context.WithTimeout(ctx, s.t.command)

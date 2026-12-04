@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/Picardas/ev-zero/internal/config"
 	"github.com/Picardas/ev-zero/internal/esphome/apipb"
 	"github.com/Picardas/ev-zero/internal/model"
 )
@@ -21,9 +23,13 @@ func call(starts, ends []string) *apipb.ExecuteServiceRequest {
 	return &apipb.ExecuteServiceRequest{Key: KeySetDispatches, Args: []*apipb.ExecuteServiceArgument{strArg(starts...), strArg(ends...)}}
 }
 
+func confirmCall(starts ...string) *apipb.ExecuteServiceRequest {
+	return &apipb.ExecuteServiceRequest{Key: KeyConfirmBlocks, Args: []*apipb.ExecuteServiceArgument{strArg(starts...)}}
+}
+
 func TestF1_7_ActionsList(t *testing.T) {
 	a := Actions()
-	if len(a) != 1 || apipb.ID(a[0]) != 41 {
+	if len(a) != 2 || apipb.ID(a[0]) != 41 || apipb.ID(a[1]) != 41 {
 		t.Fatalf("actions %v", a)
 	}
 	m := a[0].(*apipb.ListEntitiesServicesResponse)
@@ -32,6 +38,11 @@ func TestF1_7_ActionsList(t *testing.T) {
 		m.Args[0].Type != apipb.ServiceArgType_SERVICE_ARG_TYPE_STRING_ARRAY ||
 		m.Args[1].Type != apipb.ServiceArgType_SERVICE_ARG_TYPE_STRING_ARRAY {
 		t.Errorf("message %v", m)
+	}
+	m2 := a[1].(*apipb.ListEntitiesServicesResponse)
+	if m2.Name != "confirm_blocks" || m2.Key != 0x5002 || len(m2.Args) != 1 ||
+		m2.Args[0].Name != "starts" || m2.Args[0].Type != apipb.ServiceArgType_SERVICE_ARG_TYPE_STRING_ARRAY {
+		t.Errorf("message %v", m2)
 	}
 }
 
@@ -90,9 +101,56 @@ func TestF1_9_DecodeActionInvalid(t *testing.T) {
 		}
 	}
 	r := call(nil, nil)
-	r.Key = 0x5002
+	r.Key = 0x5099
 	if _, err := DecodeAction(r); !errors.Is(err, ErrUnknownAction) {
 		t.Errorf("wrong key: %v", err)
+	}
+}
+
+func TestF3_2_DecodeConfirmBlocks(t *testing.T) {
+	// Valid: unsorted, duplicates, TZ offset normalized to UTC half-hour.
+	cmd, err := DecodeAction(confirmCall(
+		"2026-12-03T01:00:00+01:00", // 2026-12-03T00:00:00Z = 1796256000
+		"2026-12-02T23:30:00Z",      // 1796254200
+		"2026-12-02T23:30:00+00:00",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := cmd.(model.ConfirmBlocks)
+	want := []int64{1796254200, 1796256000}
+	if !slices.Equal(got.Starts, want) {
+		t.Fatalf("Starts = %v, want %v", got.Starts, want)
+	}
+
+	many := func(n int) []string {
+		s := make([]string, n)
+		for i := range s {
+			s[i] = "2026-12-02T23:30:00Z"
+		}
+		return s
+	}
+	for _, c := range []struct {
+		name string
+		r    *apipb.ExecuteServiceRequest
+		want string
+	}{
+		{"0 args", &apipb.ExecuteServiceRequest{Key: KeyConfirmBlocks}, "want 1 argument, got 0"},
+		{"2 args", &apipb.ExecuteServiceRequest{Key: KeyConfirmBlocks, Args: []*apipb.ExecuteServiceArgument{strArg("2026-12-02T23:30:00Z"), strArg()}}, "want 1 argument, got 2"},
+		{"nil arg", &apipb.ExecuteServiceRequest{Key: KeyConfirmBlocks, Args: []*apipb.ExecuteServiceArgument{nil}}, "argument 1 is not a list of strings"},
+		{"scalar string", &apipb.ExecuteServiceRequest{Key: KeyConfirmBlocks, Args: []*apipb.ExecuteServiceArgument{{String_: "2026-12-02T23:30:00Z"}}}, "argument 1 is not a list of strings"},
+		{"int array", &apipb.ExecuteServiceRequest{Key: KeyConfirmBlocks, Args: []*apipb.ExecuteServiceArgument{{IntArray: []int32{1}}}}, "argument 1 is not a list of strings"},
+		{"empty array", confirmCall(), "0 blocks, want 1..64"},
+		{"too many", confirmCall(many(config.MaxConfirmBlocks + 1)...), "65 blocks, want 1..64"},
+		{"not half-hour", confirmCall("2026-12-02T23:15:00Z"), "block 1: not a half-hour"},
+		{"bad second", confirmCall("2026-12-02T23:30:01Z"), "block 1: not a half-hour"},
+		{"bad time", confirmCall("not-a-time"), "block 1: bad time"},
+		{"year 10000", confirmCall("10000-01-01T00:00:00Z"), "block 1: bad time"},
+	} {
+		cmd, err := DecodeAction(c.r)
+		if cmd != nil || err == nil || err.Error() != c.want || errors.Is(err, ErrUnknownAction) {
+			t.Errorf("%s: got (%v, %v), want %q", c.name, cmd, err, c.want)
+		}
 	}
 }
 
@@ -102,6 +160,8 @@ func FuzzDecodeAction(f *testing.F) {
 	}
 	seed(KeySetDispatches, []string{"2026-12-02T23:30:00Z"}, []string{"2026-12-03T00:30:00Z"})
 	seed(KeySetDispatches, nil, nil)
+	seed(KeyConfirmBlocks, []string{"2026-12-02T23:30:00Z"}, nil)
+	seed(KeyConfirmBlocks, []string{"2026-12-02T23:15:00Z"}, nil)
 	var s, e []string
 	for i := 0; i < 17; i++ {
 		s = append(s, fmt.Sprintf("2026-12-02T%02d:00:00Z", i))
@@ -119,14 +179,33 @@ func FuzzDecodeAction(f *testing.F) {
 			}
 			return out
 		}
-		r := call(split(a), split(b))
-		r.Key = key
+		var r *apipb.ExecuteServiceRequest
+		if key == KeyConfirmBlocks {
+			r = &apipb.ExecuteServiceRequest{Key: key, Args: []*apipb.ExecuteServiceArgument{strArg(split(a)...)}}
+		} else {
+			r = call(split(a), split(b))
+			r.Key = key
+		}
 		cmd, err := DecodeAction(r)
 		if err != nil {
 			return
 		}
-		if !cmd.(model.SetDispatches).List.Valid() {
-			t.Fatalf("invalid list accepted for %q %q", a, b)
+		switch v := cmd.(type) {
+		case model.SetDispatches:
+			if !v.List.Valid() {
+				t.Fatalf("invalid list accepted for %q %q", a, b)
+			}
+		case model.ConfirmBlocks:
+			if len(v.Starts) == 0 || len(v.Starts) > config.MaxConfirmBlocks {
+				t.Fatalf("invalid confirm count %d", len(v.Starts))
+			}
+			for i, st := range v.Starts {
+				if st < 1 || st > model.MaxTime || st%1800 != 0 || (i > 0 && v.Starts[i-1] >= st) {
+					t.Fatalf("invalid confirm starts %v", v.Starts)
+				}
+			}
+		default:
+			t.Fatalf("unexpected command type %T", cmd)
 		}
 	})
 }

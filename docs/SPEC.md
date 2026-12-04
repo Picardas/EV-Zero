@@ -1234,8 +1234,10 @@ Assistant adds it disabled.
 | 0x2023 | sensor | Peak Cost | peak_cost | | {cur} | monetary | total | 2 | | yes | Missing until both rates are set |
 | 0x2024 | sensor | Session Cost | session_cost | | {cur} | monetary | | 2 | | yes | §8.10.5 |
 | 0x2025 | text_sensor | Price Band | price_band | mdi:tag-outline | | | | | | yes | `off-peak` or `peak`; missing while the clock is not trusted |
+| 0x2027 | sensor | Unconfirmed Blocks | unconfirmed_blocks | mdi:database-clock-outline | | | measurement | 0 | 2 | yes | Half-hour blocks awaiting confirmation (§8.10.6) |
+| 0x2028 | text_sensor | Next Backfill Block | next_backfill_block | mdi:database-export-outline | | | | | 2 | yes | Oldest unconfirmed `v1` payload (§8.10.6); missing when empty or clock untrusted |
 
-That is 52 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
+That is 54 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
 
 `{cur}` in the Unit column is the currency code held (§8.10.1), filled in when the entity is listed.
 

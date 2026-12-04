@@ -41,6 +41,10 @@ func FuzzMessage(f *testing.F) {
 	}
 	seed(&apipb.ExecuteServiceRequest{Key: entities.KeySetDispatches, Args: []*apipb.ExecuteServiceArgument{
 		{StringArray: starts}, {StringArray: ends}}})
+	seed(&apipb.ExecuteServiceRequest{Key: entities.KeyConfirmBlocks, Args: []*apipb.ExecuteServiceArgument{
+		{StringArray: []string{"2026-12-02T23:30:00Z", "2026-12-03T00:00:00Z"}}}})
+	seed(&apipb.ExecuteServiceRequest{Key: entities.KeyConfirmBlocks, Args: []*apipb.ExecuteServiceArgument{
+		{StringArray: []string{"bad-time"}}}})
 	seed(&apipb.ListEntitiesRequest{})
 	seed(&apipb.DeviceInfoRequest{})
 	seed(&apipb.DisconnectRequest{})

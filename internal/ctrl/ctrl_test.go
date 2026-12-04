@@ -51,6 +51,21 @@ func (f *fakeController) Do(ctx context.Context, cmd model.Command) error {
 		f.snap.Boost = c.On
 	case model.SetDispatches:
 		s.Dispatches = c.List
+	case model.ConfirmBlocks:
+		if !f.snap.ClockTrusted {
+			return errors.New("clock is not trusted")
+		}
+		if f.snap.HasNextBackfill {
+			for _, u := range c.Starts {
+				if u == f.snap.NextBackfill.Entry.Start {
+					f.snap.UnconfirmedBlocks = max(0, f.snap.UnconfirmedBlocks-1)
+					if f.snap.UnconfirmedBlocks == 0 {
+						f.snap.HasNextBackfill = false
+						f.snap.NextBackfill = model.BackfillBlock{}
+					}
+				}
+			}
+		}
 	default:
 		return errors.New("unexpected command")
 	}
@@ -132,6 +147,7 @@ cost_off_peak:      -
 cost_peak:          -
 session_cost:       -
 halfhour_log:       0 entries, 0 waiting
+backfill_pending:   0
 `
 
 func TestStatusExample(t *testing.T) {
@@ -191,8 +207,8 @@ func TestStatusVariants(t *testing.T) {
 			t.Errorf("short record: missing %q", want)
 		}
 	}
-	if n := strings.Count(got, "\n"); n != 44 {
-		t.Errorf("status has %d lines, want 44", n)
+	if n := strings.Count(got, "\n"); n != 45 {
+		t.Errorf("status has %d lines, want 45", n)
 	}
 }
 
@@ -215,8 +231,8 @@ func TestF1_19_StatusDispatches(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "\n"); n != 46 {
-		t.Errorf("status has %d lines, want 46", n)
+	if n := strings.Count(got, "\n"); n != 47 {
+		t.Errorf("status has %d lines, want 47", n)
 	}
 	for _, c := range []struct {
 		name   string
@@ -261,6 +277,7 @@ cost_off_peak:      8.64 EUR
 cost_peak:          3.70 EUR
 session_cost:       0.26 EUR
 halfhour_log:       1234 entries, 1 waiting
+backfill_pending:   0
 `
 	if got := Status(s, "0.1.0", 1); !strings.HasSuffix(got, want) {
 		t.Errorf("status:\n%s", got)
@@ -670,7 +687,8 @@ func TestRequest(t *testing.T) {
 
 func FuzzCtrlLine(f *testing.F) {
 	for _, s := range []string{"status", "t1 on 00:30 05:30", "t2 off", "mock plug", "delay on", "t1 on 7:5 8:00", "\x00", "t1 on : :",
-		"boost on", "dispatch clear", "dispatch 2030-01-01T23:30:00Z/2030-01-02T05:30:00Z"} {
+		"boost on", "dispatch clear", "dispatch 2030-01-01T23:30:00Z/2030-01-02T05:30:00Z",
+		"confirm 2030-01-01T23:30:00Z"} {
 		f.Add(s)
 	}
 	opt := Options{Controller: newFake(), Mock: func(string) error { return nil }}
@@ -683,4 +701,52 @@ func FuzzCtrlLine(f *testing.F) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestF3_2_ConfirmCommand(t *testing.T) {
+	ts := time.Date(2030, 1, 1, 23, 30, 0, 0, time.UTC).Unix()
+	fc := newFake()
+	fc.snap.ClockTrusted = true
+	fc.snap.UnconfirmedBlocks = 2
+	fc.snap.HasNextBackfill = true
+	fc.snap.NextBackfill = model.BackfillBlock{Entry: model.LogEntry{Start: ts, KWh: 1.5, OffPeak: true}}
+	opt := Options{Controller: fc}
+	h := func(line string) string { return Handle(context.Background(), opt, line) }
+
+	if st := h("status"); !strings.Contains(st, "backfill_pending:   2 (oldest 2030-01-01T23:30:00Z)\n") {
+		t.Fatalf("status missing backfill_pending:\n%s", st)
+	}
+	if got := h("confirm"); got != replyConfirmUsage {
+		t.Errorf("confirm usage: %q", got)
+	}
+	if got := h("confirm 2030-01-01T23:15:00Z"); !strings.HasPrefix(got, "ERR bad half-hour ") {
+		t.Errorf("non-half-hour: %q", got)
+	}
+	if got := h("confirm " + strings.Repeat("2030-01-01T23:30:00Z ", 12)); got != replyConfirmLong {
+		t.Errorf("overlong confirm: %q", got)
+	}
+	many := strings.Repeat("a ", 65)
+	if got := h("confirm " + strings.TrimSpace(many)); got != "ERR too many blocks (at most 64)" {
+		t.Errorf(">64 confirm: %q", got)
+	}
+
+	// Out-of-order + duplicate timestamps normalized to sorted unique starts.
+	ts2 := ts + 1800
+	if got := h("confirm 2030-01-02T01:00:00+01:00 2030-01-01T23:30:00Z 2030-01-01T23:30:00+00:00"); got != "OK confirmed (1 unconfirmed remaining)" {
+		t.Fatalf("valid confirm: %q", got)
+	}
+	fc.mu.Lock()
+	last := fc.cmds[len(fc.cmds)-1].(model.ConfirmBlocks)
+	fc.mu.Unlock()
+	if len(last.Starts) != 2 || last.Starts[0] != ts || last.Starts[1] != ts2 {
+		t.Fatalf("ConfirmBlocks.Starts = %v, want [%d %d]", last.Starts, ts, ts2)
+	}
+
+	// Untrusted clock propagates controller error cleanly.
+	fc.mu.Lock()
+	fc.snap.ClockTrusted = false
+	fc.mu.Unlock()
+	if got := h("confirm 2030-01-02T00:00:00Z"); got != "ERR clock is not trusted" {
+		t.Errorf("untrusted clock confirm: %q", got)
+	}
 }

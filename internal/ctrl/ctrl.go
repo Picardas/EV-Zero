@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,8 @@ const (
 	replyBoostUsage    = "ERR usage: boost on|off"
 	replyDispatchUsage = "ERR usage: dispatch clear | dispatch START/END [START/END ...]"
 	replyDispatchLong  = "ERR dispatch request too long (at most 254 bytes: 5 windows)"
+	replyConfirmUsage  = "ERR usage: confirm START [START ...]"
+	replyConfirmLong   = "ERR confirm request too long (at most 254 bytes)"
 	unknownCmdLogSize  = 32
 )
 
@@ -185,6 +188,12 @@ func Handle(ctx context.Context, opt Options, line string) string {
 		}
 		return handleDispatch(ctx, opt, strings.Fields(line)[1:])
 	}
+	if line == "confirm" || strings.HasPrefix(line, "confirm ") {
+		if len(line) >= config.CtrlMaxRequest {
+			return replyConfirmLong
+		}
+		return handleConfirm(ctx, opt, strings.Fields(line)[1:])
+	}
 	if arg, ok := strings.CutPrefix(line, "mock "); ok && opt.Mock != nil {
 		if strings.ContainsAny(arg, " \t") || arg == "" {
 			return replyMockUsage
@@ -258,6 +267,30 @@ func handleDispatch(ctx context.Context, opt Options, words []string) string {
 		return errReply(err)
 	}
 	return fmt.Sprintf("OK dispatches set (%d held)", opt.Controller.Latest().Settings.Dispatches.N)
+}
+
+// handleConfirm serves "confirm START [START ...]" (SPEC §10).
+func handleConfirm(ctx context.Context, opt Options, words []string) string {
+	if len(words) == 0 {
+		return replyConfirmUsage
+	}
+	if len(words) > config.MaxConfirmBlocks {
+		return fmt.Sprintf("ERR too many blocks (at most %d)", config.MaxConfirmBlocks)
+	}
+	starts := make([]int64, 0, len(words))
+	for _, w := range words {
+		u, err := model.ParseHalfHour(w)
+		if err != nil {
+			return fmt.Sprintf("ERR bad half-hour %q: %v", truncate(w, unknownCmdLogSize), err)
+		}
+		starts = append(starts, u)
+	}
+	slices.Sort(starts)
+	starts = slices.Compact(starts)
+	if err := do(ctx, opt, model.ConfirmBlocks{Starts: starts}); err != nil {
+		return errReply(err)
+	}
+	return fmt.Sprintf("OK confirmed (%d unconfirmed remaining)", opt.Controller.Latest().UnconfirmedBlocks)
 }
 
 // ParseHHMM parses H:M with 1–2 digits each, hour < 24 and minute < 60, and returns minutes

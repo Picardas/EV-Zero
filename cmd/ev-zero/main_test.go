@@ -20,6 +20,7 @@ import (
 	"github.com/Picardas/ev-zero/internal/ctrl"
 	"github.com/Picardas/ev-zero/internal/logx"
 	"github.com/Picardas/ev-zero/internal/model"
+	"github.com/Picardas/ev-zero/internal/state"
 	"github.com/Picardas/ev-zero/internal/sysinfo"
 )
 
@@ -62,6 +63,10 @@ func TestUsageExitCodes(t *testing.T) {
 	if code, _, stderr := runCLI(t, "dispatch", w, w, w, w, w, w); code != exitUsage ||
 		!strings.HasPrefix(stderr, "ev-zero: request too long (260 bytes, at most 254)\n") {
 		t.Errorf("long dispatch: %d %q", code, stderr)
+	}
+	if code, _, stderr := runCLI(t, append([]string{"confirm"}, strings.Split(strings.Repeat("2030-01-01T00:00:00Z ", 13), " ")[:13]...)...); code != exitUsage ||
+		!strings.Contains(stderr, "request too long") {
+		t.Errorf("long confirm: %d %q", code, stderr)
 	}
 	if code, stdout, _ := runCLI(t, "--help"); code != exitOK || !strings.Contains(stdout, "ev-zero stop-charge") {
 		t.Errorf("--help: %d", code)
@@ -756,5 +761,108 @@ func TestDaemonBadKeyExits1(t *testing.T) {
 	o := daemonOptions{hwOptions: hwOptions{mock: true}, listen: "127.0.0.1:0", keyPath: writeKey(t, dir, "k", "nope", 0o600), statePath: filepath.Join(dir, "s")}
 	if code := runDaemon(context.Background(), o); code != 1 {
 		t.Errorf("code %d", code)
+	}
+}
+
+// TestF3_DaemonMockBackfillAndConfirm exercises live half-hour block recording, backfill_pending
+// reporting, CLI confirm, shutdown flush, and reload durability in mock daemon mode.
+func TestF3_DaemonMockBackfillAndConfirm(t *testing.T) {
+	logs := captureLogs(t)
+	dir := t.TempDir()
+	key := writeKey(t, dir, "key", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))+"\n", 0o600)
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	t.Setenv("NOTIFY_SOCKET", "")
+	sock := filepath.Join(dir, "c.sock")
+	clk := &testClock{}
+	o := daemonOptions{
+		hwOptions:     hwOptions{mock: true},
+		listen:        "127.0.0.1:0",
+		keyPath:       key,
+		statePath:     filepath.Join(dir, "state"),
+		sockPath:      sock,
+		mockFreshBoot: true,
+		now:           clk.now,
+		tick:          100 * time.Millisecond,
+	}
+
+	startOnce := func() (context.CancelFunc, <-chan int) {
+		logs.Reset()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan int, 1)
+		go func() { done <- runDaemon(ctx, o) }()
+		waitFor(t, func() bool { return strings.Contains(logs.String(), "EV-Zero daemon started (mode=") })
+		waitFor(t, func() bool { _, err := os.Stat(sock); return err == nil })
+		return cancel, done
+	}
+
+	cancel, done := startOnce()
+	const lim = 5 * time.Second
+	ok := func(req string) string {
+		t.Helper()
+		reply, isErr, err := ctrl.Request(sock, req)
+		if err != nil || isErr {
+			t.Fatalf("%s: err=%v reply=%q", req, err, reply)
+		}
+		return reply
+	}
+
+	// Charge across two half-hours (10:00 and 10:30). Always set mock clock before mock sync.
+	for _, req := range []string{"mock clock=2030-01-01T10:20:00Z", "mock sync", "smart",
+		"dispatch 2030-01-01T10:00:00Z/2030-01-01T12:00:00Z", "mock charge"} {
+		ok(req)
+	}
+	clk.advance(16 * time.Second)
+	waitStatus(t, sock, "applied_charging:   yes", lim)
+	clk.advance(10 * time.Second)
+	waitFor(t, func() bool {
+		st, _, _ := ctrl.Request(sock, "status")
+		return !strings.Contains(st, "energy_total:       0.000 kWh")
+	})
+
+	ok("mock clock=2030-01-01T10:30:10Z")
+	waitStatus(t, sock, "backfill_pending:   1 (oldest 2030-01-01T10:00:00Z)", lim)
+	before := ok("status")
+	clk.advance(10 * time.Second)
+	waitFor(t, func() bool {
+		st, _, _ := ctrl.Request(sock, "status")
+		return st != before && !strings.Contains(st, "block:              none")
+	})
+	ok("mock clock=2030-01-01T11:00:10Z")
+	waitStatus(t, sock, "backfill_pending:   2 (oldest 2030-01-01T10:00:00Z)", lim)
+
+	// Confirm the first block via CLI client command.
+	code, out, stderr := runCLI(t, "confirm", "--sock", sock, "2030-01-01T10:00:00Z")
+	if code != 0 || out != "OK confirmed (1 unconfirmed remaining)\n" {
+		t.Fatalf("confirm 1: code=%d out=%q err=%q", code, out, stderr)
+	}
+	waitStatus(t, sock, "backfill_pending:   1 (oldest 2030-01-01T10:30:00Z)", lim)
+
+	// Clean stop flushes pending confirmation to halfhour.log.
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("first daemon exit %d", code)
+	}
+	logPath := filepath.Join(dir, config.BlockLogFileName)
+	entries, info, err := state.ReadBlockLog(logPath)
+	if err != nil || len(entries) != 2 || info.Unconfirmed != 1 || entries[0].Confirmed == 0 || entries[1].Confirmed != 0 {
+		t.Fatalf("disk after stop 1: info=%+v entries=%+v err=%v", info, entries, err)
+	}
+
+	// Restart daemon: only the 10:30 block remains unconfirmed.
+	cancel, done = startOnce()
+	ok("mock clock=2030-01-01T11:05:00Z")
+	ok("mock sync")
+	waitStatus(t, sock, "clock_synced:       yes", lim)
+	waitStatus(t, sock, "backfill_pending:   1 (oldest 2030-01-01T10:30:00Z)", lim)
+	if reply := ok("confirm 2030-01-01T10:30:00Z"); reply != "OK confirmed (0 unconfirmed remaining)\n" {
+		t.Fatalf("confirm 2: %q", reply)
+	}
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("second daemon exit %d", code)
+	}
+	entries, info, err = state.ReadBlockLog(logPath)
+	if err != nil || info.Unconfirmed != 0 || entries[1].Confirmed == 0 {
+		t.Fatalf("disk after stop 2: info=%+v entries=%+v err=%v", info, entries, err)
 	}
 }
