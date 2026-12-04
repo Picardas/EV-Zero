@@ -1163,11 +1163,12 @@ hand-maintained ID table.
 - **Missing because the record is too short:**
   - watchdog_* and hardware_max_current when it is shorter than 66;
   - charging_current and charging_power when it is shorter than 76.
-- **Never missing:** the energy totals, rs485_errors, controller_connected, clock_synced,
+- **Never missing:** the energy totals, off-peak_energy and peak_energy, rs485_errors, controller_connected, clock_synced,
   start_delay_remaining, status and the other config entities, boost and dispatch_windows.
 - **Missing when there is nothing to show:** next_dispatch_start and next_dispatch_end with no window held;
   dispatches_last_received until a list arrives after a start; peak_rate and off-peak_rate until set;
-  rates_last_set while unknown.
+  rates_last_set while unknown; off-peak_cost and peak_cost until both rates are set; session_cost while it
+  is unknown (§8.10.5); price_band while the clock is not trusted.
 
 ### 9.6 Entities
 
@@ -1225,8 +1226,14 @@ Assistant adds it disabled.
 | 0x1084 | select | Currency | currency | mdi:cash-multiple | | | | | 1 | yes | Options `GBP`, `EUR`, `USD`, `AUD`, `CAD`, `CHF`, `DKK`, `NOK`, `NZD`, `PLN`, `SEK` |
 | 0x1085 | switch | Six-Hour Rule | six-hour_rule | mdi:timer-sand | | | | | 1 | yes | §8.10.3, default off |
 | 0x2026 | text_sensor | Rates Last Set | rates_last_set | | | timestamp | | | 2 | yes | Missing if unknown |
+| 0x2020 | sensor | Off-Peak Energy | off-peak_energy | | kWh | energy | total_increasing | 3 | | yes | Closed blocks (§8.10.2) |
+| 0x2021 | sensor | Peak Energy | peak_energy | | kWh | energy | total_increasing | 3 | | yes | Closed blocks |
+| 0x2022 | sensor | Off-Peak Cost | off-peak_cost | | {cur} | monetary | total | 2 | | yes | Missing until both rates are set |
+| 0x2023 | sensor | Peak Cost | peak_cost | | {cur} | monetary | total | 2 | | yes | Missing until both rates are set |
+| 0x2024 | sensor | Session Cost | session_cost | | {cur} | monetary | | 2 | | yes | §8.10.5 |
+| 0x2025 | text_sensor | Price Band | price_band | mdi:tag-outline | | | | | | yes | `off-peak` or `peak`; missing while the clock is not trusted |
 
-That is 46 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
+That is 52 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
 
 `{cur}` in the Unit column is the currency code held (§8.10.1), filled in when the entity is listed.
 
@@ -1403,6 +1410,20 @@ boost:              off
 smart_plan:         -
 dispatches:         0
 list_received:      -
+peak_rate:          not set
+off_peak_rate:      not set
+rates_set:          -
+off_peak_window:    23:30 - 05:30
+six_hour_rule:      off
+price_band:         -
+block:              none
+energy_off_peak:    0.000 kWh
+energy_peak:        0.000 kWh
+energy_untimed:     0.000 kWh
+cost_off_peak:      -
+cost_peak:          -
+session_cost:       -
+halfhour_log:       0 entries, 0 waiting
 ```
 
 - `clock_synced` reports clock **trust** (§8.1.1), not the raw adjtimex state.
@@ -1412,6 +1433,11 @@ list_received:      -
 - The lines after `api_sessions` are Smart mode's (§8.9): `boost` (`on` or `off`), `smart_plan` (`-`
   outside Smart mode; otherwise `waiting for clock`, `timer fallback` or `dispatch list`), the number of
   windows held, when a valid list last arrived, and one `dispatch_N` line per window as `START/END`.
+- The last fourteen lines are the charging cost's (§8.10): the two rates (`not set` until set) and when
+  they were last set, the standard off-peak window, the six-hour rule (`off`, or `on` with the time
+  counted and the counting day as yyyymmdd), the price band now, the open half-hour block (`none`, or its
+  start and energy), the off-peak, peak and untimed energy, the two cost totals and the session cost
+  (`-` while unknown), and the half-hour log's entries and closed blocks waiting to be written.
 
 ---
 
@@ -1878,11 +1904,11 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 | cmd/ev-zero (MAC, §9.7) | Resolution order permanent → saved → current → eth0 → none; only a permanent address is saved; a changed permanent address logs the WRN and is saved; with no MAC, port 6053 accepts and closes connections until one is found, then serves; the address in use never changes mid-run; `--mock` leaves the identity file alone. |
 | esphome/noise | Deterministic vector byte for byte (injected RNG). Interop with a flynn/noise initiator. Reject bytes. |
 | esphome/server | Each message type. Unknown-field tolerance. Oversize frames. Session and handshake limits. Backoff. Keepalive ping and close, using a fake clock. Log forwarding: level filtering, missed-line buffer (fills only while no subscriber is connected; replay order; timestamp prefix; drop summary; no duplicates across reconnects; byte and line caps). |
-| esphome/entities | 46 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. The Dis column. The set_dispatches action: listing, decoding, every invalid form of §9.6.2. |
+| esphome/entities | 52 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. The Dis column. The set_dispatches action: listing, decoding, every invalid form of §9.6.2. Cost entities: units, classes, missing until both rates are set. |
 | esphome/server (reboot) | A Restart press from a Noise client reaches the controller as Reboot naming the client IP, and pushes nothing |
 | controller (reboot, §8.8) | With an injected Rebooter, never a real one: strict order (duty-0 tick sent and logged, then save, then request); repeat presses ignored while pending; request error lifts the hold; 60 s timeout withdraws the request and lifts the hold; never after shutdown has begun; uptime guard; no Rebooter; board offline. The hold forces 0 at once and keeps a pending start delay. |
 | reboot | Request creates a 0600 file, accepts an existing one, does not follow a symlink; Cancel tolerates a missing file |
-| ctrl | Every request and reply in `ctrl-socket-transcript.txt`. CLI exit codes. `reboot` is an unknown command. Smart, Boost and dispatch requests; `status` prints the list. |
+| ctrl | Every request and reply in `ctrl-socket-transcript.txt`. CLI exit codes. `reboot` is an unknown command. Smart, Boost and dispatch requests; `status` prints the list. The cost lines of `status`. |
 
 ### 13.2 Fuzzing (`make fuzz`, run in CI for a short time)
 
@@ -1902,7 +1928,7 @@ None of them may panic, and none may allocate without bound.
 
 The tests start the daemon in-process with the mock backend on `127.0.0.1:0`. A Go test client (a flynn/noise
 initiator) runs:
-- handshake, Hello, DeviceInfo, ListEntities (all 46 and the action checked), subscribe;
+- handshake, Hello, DeviceInfo, ListEntities (all 52 and the action checked), subscribe;
 - every command, asserting the state pushes and the persisted state;
 - the plaintext probe, a wrong key, an oversize frame, a 4th session;
 - log streaming: subscribe, receive live lines; disconnect, trigger events, reconnect, receive them replayed once;
@@ -1921,7 +1947,7 @@ initiator) runs:
 
 `make interop` runs the same flow with the **independent** Python client in `tools/esphome_client.py`. It shares
 no code with EV-Zero. It also checks the action's listing, sends a dispatch list, an invalid one and an empty one,
-and switches Boost. It never presses a button, because it may be pointed
+and switches Boost. It sets a rate, and checks that a cost sensor is missing and an energy sensor is not before both rates are set. It never presses a button, because it may be pointed
 at a real charger. An optional extra run uses the real
 `aioesphomeapi==46.25.0`, in a venv.
 
@@ -2010,7 +2036,7 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | # | Test | Pass if |
 |---|---|---|
 | 1 | `ev-zero probe`, with nothing else using the board | Full 76-char record decoded; values plausible. Pilot duty shows 100 % at idle. |
-| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 46 entities, defaults as in §8.2, RSS within the §2.4 budget |
+| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 52 entities, defaults as in §8.2, RSS within the §2.4 budget |
 | 3 | `ev-zero status` while idle for 10 min | `rs485_errors` stable, no reconnects, no SIGSYS in the journal |
 | 4 | Set mode On with the car plugged in | State 12; `charge_duty` 0x215; about 32 A; power and energy accrue. Switching Off brings the current below 1 A within 10 s. |
 | 5 | `systemctl stop ev-zero` mid-charge | Current below 1 A within 10 s; journal shows "board confirmed duty 0" |

@@ -86,8 +86,8 @@ var stateClassNames = map[apipb.SensorStateClass]string{
 // TestTableMatchesSpec checks every attribute against SPEC §9.6 (SPEC §13.1).
 func TestTableMatchesSpec(t *testing.T) {
 	rows := specTable(t)
-	if len(rows) != 46 || len(All()) != 46 {
-		t.Fatalf("spec rows %d, table %d; want 46", len(rows), len(All()))
+	if len(rows) != 52 || len(All()) != 52 {
+		t.Fatalf("spec rows %d, table %d; want 52", len(rows), len(All()))
 	}
 	seen := map[uint32]bool{}
 	for i, r := range rows {
@@ -244,6 +244,19 @@ func TestStates(t *testing.T) {
 			t.Errorf("0x%X: %+v, want %+v", k, got, w)
 		}
 	}
+	// The charging cost (SPEC §8.10.5).
+	s = connected()
+	s.Settings.Tariff = model.Tariff{PeakRate: 0.3, PeakSet: true, OffPeakRate: 0.07, OffPeakSet: true}
+	s.Cost = model.CostState{OffPeakKWh: 12.5, PeakKWh: 3.25, OffPeakCost: 4.1234, PeakCost: 0.9876}
+	s.SessionCost, s.SessionCostKnown, s.PriceBand = 0.26, true, model.BandOffPeak
+	for k, w := range map[uint32]State{
+		KeyOffPeakEnergy: {Num: 12.5}, KeyPeakEnergy: {Num: 3.25}, KeyOffPeakCost: {Num: 4.1234},
+		KeyPeakCost: {Num: 0.9876}, KeySessionCost: {Num: 0.26}, KeyPriceBand: {Text: "off-peak"},
+	} {
+		if got := ByKey(k).State(&s); got != w {
+			t.Errorf("cost 0x%X: %+v, want %+v", k, got, w)
+		}
+	}
 	// With the default tariff: the window and currency defaults, the rule off.
 	s = connected()
 	for k, w := range map[uint32]State{
@@ -271,7 +284,8 @@ func TestStates(t *testing.T) {
 
 // TestMissing checks the SPEC §9.5 missing-state rules.
 func TestMissing(t *testing.T) {
-	unset := []uint32{KeyNextDispatchStart, KeyNextDispatchEnd, KeyDispatchesLastReceived, KeyPeakRate, KeyOffPeakRate, KeyRatesLastSet}
+	unset := []uint32{KeyNextDispatchStart, KeyNextDispatchEnd, KeyDispatchesLastReceived, KeyPeakRate, KeyOffPeakRate, KeyRatesLastSet,
+		KeyOffPeakCost, KeyPeakCost, KeySessionCost, KeyPriceBand}
 	disconnected := []uint32{KeyChargerState, KeyChargingCurrent, KeyMainsVoltage, KeyChargingPower, KeyMainsFrequency,
 		KeyCableConnected, KeyVehicleConnected, KeyChargingActive, KeyMainsFault, KeyFirmwareVersion,
 		KeyPilotCurrentLimit, KeyHardwareMaxCurrent, KeyWatchdogTimeout, KeyWatchdogCurrent}
@@ -439,7 +453,8 @@ func TestF1_17_NewEntities(t *testing.T) {
 	dis := map[uint32]bool{KeyNextDispatchStart: true, KeyNextDispatchEnd: true, KeyDispatchWindows: true, KeyDispatchesLastReceived: true,
 		// The cost settings (step 7.4) are disabled by default as well.
 		KeyPeakRate: true, KeyOffPeakRate: true, KeyOffPeakStart: true, KeyOffPeakEnd: true, KeyCurrency: true,
-		KeySixHourRule: true, KeyRatesLastSet: true}
+		KeySixHourRule: true, KeyRatesLastSet: true, KeyOffPeakEnergy: true, KeyPeakEnergy: true,
+		KeyOffPeakCost: true, KeyPeakCost: true, KeySessionCost: true, KeyPriceBand: true}
 	seen := map[uint32]bool{}
 	for i := range All() {
 		e := &All()[i]
@@ -469,5 +484,65 @@ func TestF2_12_SettingsEntities(t *testing.T) {
 	}
 	if o := ByKey(KeyCurrency).Options; len(o) != 11 || o[0] != "GBP" {
 		t.Errorf("currency options %q", o)
+	}
+}
+
+// TestF2_12_CostEntities checks the six cost entities of SPEC §9.6.
+func TestF2_12_CostEntities(t *testing.T) {
+	want := []struct {
+		key             uint32
+		platform        Platform
+		devClass, class string
+		unit            string
+	}{
+		{KeyOffPeakEnergy, Sensor, "energy", "total_increasing", "kWh"},
+		{KeyPeakEnergy, Sensor, "energy", "total_increasing", "kWh"},
+		{KeyOffPeakCost, Sensor, "monetary", "total", "GBP"},
+		{KeyPeakCost, Sensor, "monetary", "total", "GBP"},
+		{KeySessionCost, Sensor, "monetary", "", "GBP"},
+		{KeyPriceBand, TextSensor, "", "", ""},
+	}
+	for _, w := range want {
+		e := ByKey(w.key)
+		if e == nil {
+			t.Fatalf("0x%X missing", w.key)
+		}
+		if e.Platform != w.platform || e.DeviceClass != w.devClass || stateClassNames[e.StateClass] != w.class || !e.DisabledByDefault {
+			t.Errorf("0x%X: %+v", w.key, e)
+		}
+		var unit string
+		switch m := e.ListMessage("GBP").(type) {
+		case *apipb.ListEntitiesSensorResponse:
+			unit = m.UnitOfMeasurement
+		case *apipb.ListEntitiesTextSensorResponse:
+		default:
+			t.Fatalf("0x%X: %T", w.key, m)
+		}
+		if unit != w.unit {
+			t.Errorf("0x%X: unit %q, want %q", w.key, unit, w.unit)
+		}
+	}
+}
+
+// TestF2_8_CostUnknownUntilRates checks that cost is missing until both rates are set (SPEC §8.10.5).
+func TestF2_8_CostUnknownUntilRates(t *testing.T) {
+	costs := []uint32{KeyOffPeakCost, KeyPeakCost}
+	energy := []uint32{KeyOffPeakEnergy, KeyPeakEnergy}
+	for _, c := range []struct {
+		peak, off bool
+		costsOK   bool
+	}{{false, false, false}, {true, false, false}, {false, true, false}, {true, true, true}} {
+		s := connected()
+		s.Settings.Tariff = model.Tariff{PeakSet: c.peak, OffPeakSet: c.off}
+		for _, k := range costs {
+			if got := ByKey(k).State(&s); got.Missing == c.costsOK || (c.costsOK && got.Num != 0) {
+				t.Errorf("peak=%v off=%v 0x%X: %+v", c.peak, c.off, k, got)
+			}
+		}
+		for _, k := range energy {
+			if got := ByKey(k).State(&s); got.Missing {
+				t.Errorf("peak=%v off=%v 0x%X energy missing", c.peak, c.off, k)
+			}
+		}
 	}
 }

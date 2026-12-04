@@ -118,6 +118,20 @@ boost:              off
 smart_plan:         -
 dispatches:         0
 list_received:      -
+peak_rate:          not set
+off_peak_rate:      not set
+rates_set:          -
+off_peak_window:    23:30 - 05:30
+six_hour_rule:      off
+price_band:         -
+block:              none
+energy_off_peak:    0.000 kWh
+energy_peak:        0.000 kWh
+energy_untimed:     0.000 kWh
+cost_off_peak:      -
+cost_peak:          -
+session_cost:       -
+halfhour_log:       0 entries, 0 waiting
 `
 
 func TestStatusExample(t *testing.T) {
@@ -177,8 +191,8 @@ func TestStatusVariants(t *testing.T) {
 			t.Errorf("short record: missing %q", want)
 		}
 	}
-	if n := strings.Count(got, "\n"); n != 30 {
-		t.Errorf("status has %d lines, want 30", n)
+	if n := strings.Count(got, "\n"); n != 44 {
+		t.Errorf("status has %d lines, want 44", n)
 	}
 }
 
@@ -201,8 +215,8 @@ func TestF1_19_StatusDispatches(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "\n"); n != 32 {
-		t.Errorf("status has %d lines, want 32", n)
+	if n := strings.Count(got, "\n"); n != 46 {
+		t.Errorf("status has %d lines, want 46", n)
 	}
 	for _, c := range []struct {
 		name   string
@@ -219,6 +233,37 @@ func TestF1_19_StatusDispatches(t *testing.T) {
 		if got := Status(v, "0.1.0", 1); !strings.Contains(got, "smart_plan:         "+c.want+"\n") {
 			t.Errorf("%s: %s", c.name, got)
 		}
+	}
+}
+
+func TestF2_15_StatusCost(t *testing.T) {
+	s := exampleSnapshot()
+	s.Settings.Tariff = model.Tariff{PeakRate: 0.3, PeakSet: true, OffPeakRate: 0.07, OffPeakSet: true,
+		RatesSetAt: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC).Unix(), OffPeakStart: 1410, OffPeakEnd: 330,
+		Currency: "EUR", SixHourRule: true}
+	s.Cost = model.CostState{OffPeakKWh: 123.4561, PeakKWh: 12.3449, OffPeakCost: 8.6419, PeakCost: 3.7,
+		CapSeconds: 11520, CapDay: 20261202,
+		Open: model.Block{Start: time.Date(2026, 12, 2, 23, 30, 0, 0, time.UTC).Unix(), KWh: 1.2344}}
+	s.PriceBand = model.BandOffPeak
+	s.SessionCost, s.SessionCostKnown = 0.2599, true
+	s.LogEntries, s.Unlogged = 1234, 1
+	const want = `peak_rate:          0.3000 EUR/kWh
+off_peak_rate:      0.0700 EUR/kWh
+rates_set:          2026-12-01T09:00:00Z
+off_peak_window:    23:30 - 05:30
+six_hour_rule:      on (3 h 12 min counted, day 20261202)
+price_band:         off-peak
+block:              2026-12-02T23:30:00Z 1.234 kWh
+energy_off_peak:    123.456 kWh
+energy_peak:        12.345 kWh
+energy_untimed:     0.000 kWh
+cost_off_peak:      8.64 EUR
+cost_peak:          3.70 EUR
+session_cost:       0.26 EUR
+halfhour_log:       1234 entries, 1 waiting
+`
+	if got := Status(s, "0.1.0", 1); !strings.HasSuffix(got, want) {
+		t.Errorf("status:\n%s", got)
 	}
 }
 

@@ -111,8 +111,8 @@ func TestHelloDeviceInfoListEntities(t *testing.T) {
 		}
 		keys[key] = true
 	}
-	if len(keys) != 46 {
-		t.Fatalf("listed %d entities, want 46", len(keys))
+	if len(keys) != 52 {
+		t.Fatalf("listed %d entities, want 52", len(keys))
 	}
 	if actions != 1 {
 		t.Fatalf("listed %d actions, want 1", actions)
@@ -153,8 +153,8 @@ func TestSubscribeAndCommands(t *testing.T) {
 	other := e.connectHello()
 	states := c.subscribe()
 	other.subscribe()
-	if len(states) != 44 {
-		t.Fatalf("%d states, want 44", len(states))
+	if len(states) != 50 {
+		t.Fatalf("%d states, want 50", len(states))
 	}
 	if m := states[entities.KeyChargeMode].(*apipb.SelectStateResponse); m.State != "Off" || m.MissingState {
 		t.Fatalf("charge mode %v", m)
@@ -233,7 +233,7 @@ func TestSubscribeAndCommands(t *testing.T) {
 		t.Fatalf("restart: %v", cmds)
 	}
 	// Subscribing again re-sends everything.
-	if got := c.subscribe(); len(got) != 44 {
+	if got := c.subscribe(); len(got) != 50 {
 		t.Fatal("re-subscribe")
 	}
 }

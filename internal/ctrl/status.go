@@ -125,6 +125,49 @@ func Status(s model.Snapshot, version string, apiSessions int) string {
 	for i, w := range s.Settings.Dispatches.Windows() {
 		line(fmt.Sprintf("dispatch_%d", i+1), "%s", w)
 	}
+	t, cs := s.Settings.Tariff, s.Cost
+	rate := func(v float64, set bool) string {
+		if !set {
+			return "not set"
+		}
+		return fmt.Sprintf("%.4f %s/kWh", v, t.Currency)
+	}
+	money := func(v float64, known bool) string {
+		if !known {
+			return missing
+		}
+		return fmt.Sprintf("%.2f %s", v, t.Currency)
+	}
+	line("peak_rate", "%s", rate(t.PeakRate, t.PeakSet))
+	line("off_peak_rate", "%s", rate(t.OffPeakRate, t.OffPeakSet))
+	if t.RatesSetAt > 0 {
+		line("rates_set", "%s", model.FormatTime(t.RatesSetAt))
+	} else {
+		line("rates_set", "%s", missing)
+	}
+	line("off_peak_window", "%02d:%02d - %02d:%02d", t.OffPeakStart/60, t.OffPeakStart%60, t.OffPeakEnd/60, t.OffPeakEnd%60)
+	if t.SixHourRule {
+		line("six_hour_rule", "on (%s counted, day %d)", age(time.Duration(cs.CapSeconds)*time.Second), cs.CapDay)
+	} else {
+		line("six_hour_rule", "off")
+	}
+	if s.PriceBand == model.BandUnknown {
+		line("price_band", "%s", missing)
+	} else {
+		line("price_band", "%s", s.PriceBand)
+	}
+	if cs.Open.Start == 0 {
+		line("block", "none")
+	} else {
+		line("block", "%s %.3f kWh", model.FormatTime(cs.Open.Start), cs.Open.KWh)
+	}
+	line("energy_off_peak", "%.3f kWh", cs.OffPeakKWh)
+	line("energy_peak", "%.3f kWh", cs.PeakKWh)
+	line("energy_untimed", "%.3f kWh", cs.UntimedKWh)
+	line("cost_off_peak", "%s", money(cs.OffPeakCost, t.Priced()))
+	line("cost_peak", "%s", money(cs.PeakCost, t.Priced()))
+	line("session_cost", "%s", money(s.SessionCost, s.SessionCostKnown))
+	line("halfhour_log", "%d entries, %d waiting", s.LogEntries, s.Unlogged)
 	return b.String()
 }
 

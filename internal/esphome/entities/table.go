@@ -46,6 +46,12 @@ const (
 	KeyDispatchWindows        = 0x2012
 	KeyDispatchesLastReceived = 0x2013
 	KeyRatesLastSet           = 0x2026
+	KeyOffPeakEnergy          = 0x2020
+	KeyPeakEnergy             = 0x2021
+	KeyOffPeakCost            = 0x2022
+	KeyPeakCost               = 0x2023
+	KeySessionCost            = 0x2024
+	KeyPriceBand              = 0x2025
 	KeyCableConnected         = 0x3001
 	KeyVehicleConnected       = 0x3002
 	KeyChargingActive         = 0x3003
@@ -295,4 +301,43 @@ var table = []Entity{
 	{Key: KeyRatesLastSet, Platform: TextSensor, Name: "Rates Last Set", ObjectID: "rates_last_set",
 		DeviceClass: "timestamp", Category: CatDiag, DisabledByDefault: true,
 		get: func(s *model.Snapshot) State { return stamp(s.Settings.Tariff.RatesSetAt) }},
+	// The charging cost (SPEC §8.10.5).
+	{Key: KeyOffPeakEnergy, Platform: Sensor, Name: "Off-Peak Energy", ObjectID: "off-peak_energy", Unit: "kWh",
+		DeviceClass: "energy", StateClass: SCTotalIncreasing, Decimals: 3, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State { return num(s.Cost.OffPeakKWh) }},
+	{Key: KeyPeakEnergy, Platform: Sensor, Name: "Peak Energy", ObjectID: "peak_energy", Unit: "kWh",
+		DeviceClass: "energy", StateClass: SCTotalIncreasing, Decimals: 3, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State { return num(s.Cost.PeakKWh) }},
+	{Key: KeyOffPeakCost, Platform: Sensor, Name: "Off-Peak Cost", ObjectID: "off-peak_cost", Unit: "{cur}",
+		DeviceClass: "monetary", StateClass: SCTotal, Decimals: 2, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State {
+			if !s.Settings.Tariff.Priced() {
+				return missing
+			}
+			return num(s.Cost.OffPeakCost)
+		}},
+	{Key: KeyPeakCost, Platform: Sensor, Name: "Peak Cost", ObjectID: "peak_cost", Unit: "{cur}",
+		DeviceClass: "monetary", StateClass: SCTotal, Decimals: 2, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State {
+			if !s.Settings.Tariff.Priced() {
+				return missing
+			}
+			return num(s.Cost.PeakCost)
+		}},
+	{Key: KeySessionCost, Platform: Sensor, Name: "Session Cost", ObjectID: "session_cost", Unit: "{cur}",
+		DeviceClass: "monetary", Decimals: 2, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State {
+			if !s.SessionCostKnown {
+				return missing
+			}
+			return num(s.SessionCost)
+		}},
+	{Key: KeyPriceBand, Platform: TextSensor, Name: "Price Band", ObjectID: "price_band", Icon: "mdi:tag-outline",
+		DisabledByDefault: true,
+		get: func(s *model.Snapshot) State {
+			if s.PriceBand == model.BandUnknown {
+				return missing
+			}
+			return text(s.PriceBand.String())
+		}},
 }
