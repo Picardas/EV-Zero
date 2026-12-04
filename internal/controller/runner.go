@@ -190,7 +190,7 @@ func New(opt Options) (*Runner, error) {
 			}
 		}
 		file.Unlogged = kept
-		r.saver.queue = computeBackfillQueue(entries, file.Cost, file.Unlogged)
+		r.saver.queue = computeBackfillQueue(entries, file.Cost, file.Unlogged, info.Unconfirmed)
 	}
 	bootID, ok := r.si.BootID()
 	if !ok {
@@ -871,7 +871,7 @@ func (s *saver) loop() {
 				s.flushNow = false
 			}
 		case s.sweepCutoff != 0:
-			if len(s.pendingConfirms) > 0 && !s.flushConfirmsLocked() {
+			if len(s.pendingConfirms) > 0 && (s.confirmLastAt.IsZero() || !s.flushConfirmsLocked() || s.closed) {
 				s.sweepCutoff = 0
 				s.swept = s.sweeps
 				s.cond.Broadcast()

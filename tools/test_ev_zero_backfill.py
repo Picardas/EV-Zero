@@ -7,9 +7,11 @@ Usage:
 """
 import argparse
 import base64
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import http
+import io
 import json
 import os
 import shutil
@@ -43,8 +45,9 @@ def free_port() -> int:
 class MockHAWebSocketServer:
     """Strict mock of Home Assistant Core 2026.11 /api/websocket recorder statistics endpoints."""
 
-    def __init__(self, expected_token: str = "test-ha-token"):
+    def __init__(self, expected_token: str = "test-ha-token", ssl_context: ssl.SSLContext | None = None):
         self.expected_token = expected_token
+        self.ssl_context = ssl_context
         self.lock = threading.Lock()
         # {stat_id: {hour_epoch_int: {"start": ms_int, "state": float, "sum": float}}}
         self.series: dict[str, dict[int, dict]] = {}
@@ -63,12 +66,17 @@ class MockHAWebSocketServer:
         self.srv.bind(("127.0.0.1", 0))
         self.srv.listen(16)
         self.port = self.srv.getsockname()[1]
-        self.url = f"ws://127.0.0.1:{self.port}/api/websocket"
+        scheme = "wss" if ssl_context is not None else "ws"
+        self.url = f"{scheme}://127.0.0.1:{self.port}/api/websocket"
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
     def close(self) -> None:
         self._stop = True
+        try:
+            self.srv.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             self.srv.close()
         except OSError:
@@ -76,6 +84,10 @@ class MockHAWebSocketServer:
         with self.lock:
             conns = list(self._conns)
         for c in conns:
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 c.close()
             except OSError:
@@ -165,6 +177,9 @@ class MockHAWebSocketServer:
     def _handle_conn(self, conn: socket.socket) -> None:
         try:
             conn.settimeout(15.0)
+            if self.ssl_context is not None:
+                conn = self.ssl_context.wrap_socket(conn, server_side=True)
+                conn.settimeout(15.0)
             raw = bytearray()
             while b"\r\n\r\n" not in raw:
                 chunk = conn.recv(4096)
@@ -504,10 +519,20 @@ class TestBackfillUnit(unittest.TestCase):
             "v1 2026-12-02T23:30:00Z 1.000000 off-peak 0.0700 - - 1.000000 0.000000 0.0000 0.0000 GBP",
             "v1 2026-12-02T23:30:00Z 1.000000 off-peak - - ds 1.000000 0.000000 0.0000 0.0000 GBP",
             "v1 2026-12-02T23:30:00Z 1.000000 off-peak - - - 1.000000 0.000000 0.0000 0.0000 gbp",
+            f"v1 2026-12-02T23:30:00Z 1{'0'*400}.000000 off-peak - - - 1.000000 0.000000 0.0000 0.0000 GBP",
         ]
         for raw in bad_cases:
             with self.assertRaises(bf.BackfillError, msg=raw):
                 bf.parse_block_payload(raw)
+
+        # CLI rejects invalid timeout flags cleanly without socket non-blocking errors.
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = bf.main(["--block", good, "--io-timeout", "0", "--token-file", "/nonexistent"])
+            self.assertEqual(rc, 1)
+            rc = bf.main(["--block", good, "--io-timeout", "nan", "--token-file", "/nonexistent"])
+            self.assertEqual(rc, 1)
+            rc = bf.main(["--block", good, "--verify-timeout", "-1", "--token-file", "/nonexistent"])
+            self.assertEqual(rc, 1)
 
     def test_validate_source(self):
         self.assertEqual(bf.validate_source("ev_zero"), "ev_zero")
@@ -538,6 +563,11 @@ class TestBackfillUnit(unittest.TestCase):
                 with open(plain, "w") as f:
                     f.write("raw_token_abc\n")
                 self.assertEqual(bf.load_token(plain, "ev_zero_ha_token"), "raw_token_abc")
+
+                bom_yml = os.path.join(d, "secrets_bom.yaml")
+                with open(bom_yml, "wb") as f:
+                    f.write(b"\xef\xbb\xbfev_zero_ha_token: bom_tok_999\n")
+                self.assertEqual(bf.load_token(bom_yml, "ev_zero_ha_token"), "bom_tok_999")
 
                 os.environ["EV_ZERO_HA_TOKEN"] = "env_token_xyz"
                 self.assertEqual(bf.load_token("/nonexistent", "ev_zero_ha_token"), "env_token_xyz")
@@ -576,6 +606,176 @@ class TestBackfillUnit(unittest.TestCase):
                 self.assertEqual(ha.hourly_changes("ev_zero:off_peak_cost"), {"2026-12-01T00:00:00Z": 0.175})
         finally:
             ha.close()
+
+    def test_cross_month_prior_lookup(self):
+        # M1: existing statistic in an earlier month (October) with empty [month_start - 3d, hour_start)
+        # triggers period="month" fallback so no redundant T-1h baseline row is written in December.
+        ha = MockHAWebSocketServer(expected_token="tok-month")
+        try:
+            oct_ep = int(datetime(2026, 10, 15, 10, 0, tzinfo=timezone.utc).timestamp())
+            ha.series["ev_zero:off_peak_energy"] = {oct_ep: {"start": oct_ep * 1000, "state": 50.0, "sum": 50.0}}
+            ha.series["ev_zero:off_peak_cost"] = {oct_ep: {"start": oct_ep * 1000, "state": 3.5, "sum": 3.5}}
+
+            block = bf.parse_block_payload(
+                "v1 2026-12-10T10:00:00Z 2.500000 off-peak 0.0700 0.1750 - 52.500000 0.000000 3.6750 0.0000 GBP"
+            )
+            bf.backfill_block(block, ha.url, "tok-month", "ev_zero", "EV Charger", 5.0, 5.0, False)
+
+            self.assertTrue(any(q.get("period") == "month" for q in ha.query_calls))
+            dec_09_ep = int(datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc).timestamp())
+            self.assertNotIn(dec_09_ep, ha.series["ev_zero:off_peak_energy"])
+            self.assertNotIn(dec_09_ep, ha.series["ev_zero:off_peak_cost"])
+            self.assertEqual(ha.hourly_changes("ev_zero:off_peak_energy"), {"2026-12-10T10:00:00Z": 2.5})
+            self.assertEqual(ha.hourly_changes("ev_zero:off_peak_cost"), {"2026-12-10T10:00:00Z": 0.175})
+        finally:
+            ha.close()
+
+    def test_nonzero_upgrade_baseline(self):
+        # M1: upgrading an existing charger with prior swept history inserts base_val = target_sum - delta
+        # at hour_start - 1h so Energy Dashboard delta at hour_start equals block.kwh (not lifetime sum).
+        ha = MockHAWebSocketServer(expected_token="tok-base")
+        try:
+            block = bf.parse_block_payload(
+                "v1 2026-12-01T10:00:00Z 2.500000 off-peak 0.0700 0.1750 s 102.500000 0.000000 7.1750 0.0000 GBP"
+            )
+            bf.backfill_block(block, ha.url, "tok-base", "ev_zero", "EV Charger", 5.0, 5.0, False)
+
+            ep_09 = int(datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc).timestamp())
+            self.assertAlmostEqual(ha.series["ev_zero:off_peak_energy"][ep_09]["sum"], 100.0, places=6)
+            self.assertAlmostEqual(ha.series["ev_zero:off_peak_cost"][ep_09]["sum"], 7.0, places=4)
+            self.assertEqual(ha.hourly_changes("ev_zero:off_peak_energy"), {"2026-12-01T10:00:00Z": 2.5})
+            self.assertEqual(ha.hourly_changes("ev_zero:off_peak_cost"), {"2026-12-01T10:00:00Z": 0.175})
+        finally:
+            ha.close()
+
+    def test_verify_timeout_and_ws_errors(self):
+        block = bf.parse_block_payload(
+            "v1 2026-12-01T10:00:00Z 1.000000 off-peak 0.0700 0.0700 - 1.000000 0.000000 0.0700 0.0000 GBP"
+        )
+        # 1. Verify timeout when async recorder task exceeds verify_timeout.
+        ha = MockHAWebSocketServer(expected_token="tok-err")
+        ha.async_delay_s = 1.0
+        try:
+            with self.assertRaisesRegex(bf.BackfillError, "timed out"):
+                bf.backfill_block(block, ha.url, "tok-err", "ev_zero", "EV Charger", 0.15, 5.0, False)
+
+            # 2. Authentication rejection (auth_invalid).
+            with self.assertRaisesRegex(bf.BackfillError, "auth_invalid"):
+                bf.backfill_block(block, ha.url, "wrong-token", "ev_zero", "EV Charger", 1.0, 5.0, False)
+        finally:
+            ha.close()
+
+        # 3. Non-101 upgrade, bad Sec-WebSocket-Accept, and oversized WS frame (> MAX_WS_MESSAGE_BYTES).
+        def serve_once(handler_fn):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            port = srv.getsockname()[1]
+
+            def run():
+                try:
+                    c, _ = srv.accept()
+                    try:
+                        c.settimeout(5.0)
+                        handler_fn(c)
+                    finally:
+                        c.close()
+                except OSError:
+                    pass
+
+            th = threading.Thread(target=run, daemon=True)
+            th.start()
+            return srv, port, th
+
+        srv, port, th = serve_once(lambda c: c.sendall(b"HTTP/1.1 500 Internal Server Error\r\n\r\n"))
+        try:
+            with self.assertRaisesRegex(bf.BackfillError, "upgrade rejected"):
+                bf.WSClient(f"ws://127.0.0.1:{port}/api/websocket", io_timeout=5.0)
+        finally:
+            srv.close()
+            th.join(timeout=2)
+
+        srv, port, th = serve_once(
+            lambda c: (
+                c.recv(4096),
+                c.sendall(
+                    b"HTTP/1.1 101 Switching Protocols\r\n"
+                    b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    b"Sec-WebSocket-Accept: invalid=\r\n\r\n"
+                ),
+            )
+        )
+        try:
+            with self.assertRaisesRegex(bf.BackfillError, "Sec-WebSocket-Accept"):
+                bf.WSClient(f"ws://127.0.0.1:{port}/api/websocket", io_timeout=5.0)
+        finally:
+            srv.close()
+            th.join(timeout=2)
+
+        def send_oversized(c):
+            raw = c.recv(4096).decode("latin-1")
+            key = [ln.split(":", 1)[1].strip() for ln in raw.split("\r\n") if ln.lower().startswith("sec-websocket-key:")][0]
+            acc = base64.b64encode(hashlib.sha1(key.encode("ascii") + bf.WS_GUID).digest()).decode("ascii")
+            c.sendall(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode("ascii")
+            )
+            c.sendall(bytes([0x81, 127]) + struct.pack("!Q", bf.MAX_WS_MESSAGE_BYTES + 1))
+
+        srv, port, th = serve_once(send_oversized)
+        try:
+            ws = bf.WSClient(f"ws://127.0.0.1:{port}/api/websocket", io_timeout=5.0)
+            try:
+                with self.assertRaisesRegex(bf.BackfillError, "too large"):
+                    ws.recv_text()
+            finally:
+                ws.close()
+        finally:
+            srv.close()
+            th.join(timeout=2)
+
+    def test_wss_tls_sni_and_insecure(self):
+        # M1: wss:// rejects an untrusted self-signed cert by default and succeeds with --insecure.
+        with tempfile.TemporaryDirectory() as d:
+            cert = os.path.join(d, "cert.pem")
+            key = os.path.join(d, "key.pem")
+            subprocess.run(
+                [
+                    "openssl",
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    key,
+                    "-out",
+                    cert,
+                    "-days",
+                    "1",
+                    "-subj",
+                    "/CN=127.0.0.1",
+                    "-addext",
+                    "subjectAltName=IP:127.0.0.1",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(certfile=cert, keyfile=key)
+            ha = MockHAWebSocketServer(expected_token="tok-tls", ssl_context=ctx)
+            try:
+                block = bf.parse_block_payload(
+                    "v1 2026-12-01T10:00:00Z 1.500000 off-peak 0.0700 0.1050 s 1.500000 0.000000 0.1050 0.0000 GBP"
+                )
+                with self.assertRaises(ssl.SSLError):
+                    bf.backfill_block(block, ha.url, "tok-tls", "ev_zero", "EV Charger", 5.0, 5.0, insecure=False)
+
+                bf.backfill_block(block, ha.url, "tok-tls", "ev_zero", "EV Charger", 5.0, 5.0, insecure=True)
+                self.assertEqual(ha.hourly_changes("ev_zero:off_peak_energy"), {"2026-12-01T10:00:00Z": 1.5})
+            finally:
+                ha.close()
 
 
 class TestBackfillEndToEnd(unittest.TestCase):
@@ -792,10 +992,10 @@ class TestBackfillEndToEnd(unittest.TestCase):
                 "2025-11-30T10:00:00Z 1.000000 off-peak 0.0700 0.0700 s 2026-05-01T12:00:00Z",
                 # Unconfirmed >6m ago (2025-11-30T10:30Z) -> DROPPED
                 "2025-11-30T10:30:00Z 1.000000 off-peak 0.0700 0.0700 s -",
-                # Unconfirmed <6m ago (2025-12-15) -> KEPT
-                "2025-12-15T10:00:00Z 2.000000 off-peak 0.0700 0.1400 s -",
-                # Confirmed >3m ago (2026-02-28) -> DROPPED
-                "2026-02-25T10:00:00Z 1.000000 off-peak 0.0700 0.0700 s 2026-02-28T12:00:00Z",
+                # Confirmed >3m ago (2026-02-28) before any unconfirmed entry -> DROPPED
+                "2026-02-24T10:00:00Z 1.000000 off-peak 0.0700 0.0700 s 2026-02-28T12:00:00Z",
+                # Unconfirmed <6m ago (2026-02-25T10:00Z) -> KEPT
+                "2026-02-25T10:00:00Z 2.000000 off-peak 0.0700 0.1400 s -",
                 # Confirmed <3m ago (2026-03-02) -> KEPT
                 "2026-02-25T10:30:00Z 1.500000 off-peak 0.0700 0.1050 s 2026-03-02T12:00:00Z",
             ]
@@ -805,13 +1005,13 @@ class TestBackfillEndToEnd(unittest.TestCase):
             try:
                 dm.start("2026-06-01T12:00:00Z")
                 status = wait_ctrl_status(dm.sock, "halfhour_log:       2 entries, 0 waiting")
-                self.assertIn("backfill_pending:   1 (oldest 2025-12-15T10:00:00Z)", status)
+                self.assertIn("backfill_pending:   1 (oldest 2026-02-25T10:00:00Z)", status)
                 self.assertIn("energy_off_peak:    6.500 kWh", status)
                 self.assertEqual(dm.stop(), 0)
                 with open(os.path.join(d, "halfhour.log")) as f:
                     lines = [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
                 self.assertEqual(len(lines), 2)
-                self.assertTrue(lines[0].startswith("2025-12-15T10:00:00Z"))
+                self.assertTrue(lines[0].startswith("2026-02-25T10:00:00Z"))
                 self.assertTrue(lines[1].startswith("2026-02-25T10:30:00Z"))
             finally:
                 dm.stop()

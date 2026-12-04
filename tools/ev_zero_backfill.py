@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 import os
 import re
 import socket
@@ -102,19 +103,31 @@ def parse_block_payload(raw: str) -> BackfillBlock:
     if not validate_flags(flags):
         raise BackfillError(f"invalid flags {flags!r}")
     priced = rate_s != "-"
+    kwh = float(m.group(3))
+    rate = float(rate_s) if priced else 0.0
+    cost = float(cost_s) if priced else 0.0
+    sum_off_peak_kwh = float(m.group(8))
+    sum_peak_kwh = float(m.group(9))
+    sum_off_peak_cost = float(m.group(10))
+    sum_peak_cost = float(m.group(11))
+    if not all(
+        math.isfinite(x)
+        for x in (kwh, rate, cost, sum_off_peak_kwh, sum_peak_kwh, sum_off_peak_cost, sum_peak_cost)
+    ):
+        raise BackfillError(f"non-finite numeric value in v1 backfill payload: {raw!r}")
     return BackfillBlock(
         start_str=start_str,
         start_dt=start_dt,
-        kwh=float(m.group(3)),
+        kwh=kwh,
         band=m.group(4),
         priced=priced,
-        rate=float(rate_s) if priced else 0.0,
-        cost=float(cost_s) if priced else 0.0,
+        rate=rate,
+        cost=cost,
         flags=flags,
-        sum_off_peak_kwh=float(m.group(8)),
-        sum_peak_kwh=float(m.group(9)),
-        sum_off_peak_cost=float(m.group(10)),
-        sum_peak_cost=float(m.group(11)),
+        sum_off_peak_kwh=sum_off_peak_kwh,
+        sum_peak_kwh=sum_peak_kwh,
+        sum_off_peak_cost=sum_off_peak_cost,
+        sum_peak_cost=sum_peak_cost,
         currency=m.group(12),
     )
 
@@ -162,7 +175,7 @@ def load_token(token_file: str, token_key: str) -> str:
     if env_tok:
         return env_tok
     try:
-        with open(token_file, "r", encoding="utf-8") as f:
+        with open(token_file, "r", encoding="utf-8-sig") as f:
             text = f.read()
     except OSError as e:
         raise BackfillError(f"cannot read token file {token_file}: {e}") from e
@@ -279,21 +292,29 @@ class WSClient:
             path += "?" + parsed.query
 
         raw_sock = socket.create_connection((host, port), timeout=io_timeout)
-        raw_sock.settimeout(io_timeout)
-        if use_tls:
-            ctx = ssl.create_default_context()
-            if insecure:
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-            self.sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-            self.sock.settimeout(io_timeout)
-        else:
-            self.sock = raw_sock
-
+        self.sock = raw_sock
         self._buf = bytearray()
         self._closed = False
         self._next_id = 1
-        self._handshake(host, port, default_port, path)
+        try:
+            raw_sock.settimeout(io_timeout)
+            if use_tls:
+                ctx = ssl.create_default_context()
+                if insecure:
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                self.sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+                self.sock.settimeout(io_timeout)
+            self._handshake(host, port, default_port, path)
+        except BaseException:
+            self._closed = True
+            for s in (getattr(self, "sock", None), raw_sock):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            raise
 
     def _handshake(self, host: str, port: int, default_port: int, path: str) -> None:
         ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -323,7 +344,8 @@ class WSClient:
         self._buf.extend(raw[sep + 4 :])
 
         lines = head.split("\r\n")
-        if not lines or " 101 " not in (lines[0] + " "):
+        status_parts = lines[0].split(None, 2) if lines else []
+        if len(status_parts) < 2 or not status_parts[0].startswith("HTTP/1.") or status_parts[1] != "101":
             raise BackfillError(f"WebSocket upgrade rejected: {lines[0] if lines else ''!r}")
         headers = {}
         for ln in lines[1:]:
@@ -588,6 +610,10 @@ def main(argv=None) -> int:
     ap.add_argument("--insecure", action="store_true", help="Disable TLS certificate validation for wss://")
     args = ap.parse_args(argv)
     try:
+        if not math.isfinite(args.io_timeout) or args.io_timeout <= 0:
+            raise BackfillError(f"invalid --io-timeout {args.io_timeout!r}: must be > 0")
+        if not math.isfinite(args.verify_timeout) or args.verify_timeout < 0:
+            raise BackfillError(f"invalid --verify-timeout {args.verify_timeout!r}: must be >= 0")
         source = validate_source(args.source)
         block = parse_block_payload(args.block)
         token = load_token(args.token_file, args.token_key)

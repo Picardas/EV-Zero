@@ -438,10 +438,12 @@ type SweepResult struct {
 }
 
 // SweepBlockLog removes entries whose start is before cutoffUnconfirmed, confirmed entries whose
-// confirmation time is before cutoffConfirmed, entries after future, and unreadable lines, by an
-// atomic rewrite. Kept lines are copied unchanged. If there is nothing to remove it writes nothing.
-// It reads the whole file up to sweepMaxBytes (2 * BlockLogMaxBytes), so a full log shrinks again
-// and no entry is lost. A file larger than sweepMaxBytes was not written by the daemon and is left alone.
+// confirmation time is before cutoffConfirmed (until the first kept unconfirmed entry, so later
+// out-of-order confirmed entries stay to preserve startup cumulative totals), entries after future,
+// and unreadable lines, by an atomic rewrite. Kept lines are copied unchanged. If there is nothing
+// to remove it writes nothing. It reads the whole file up to sweepMaxBytes (2 * BlockLogMaxBytes),
+// so a full log shrinks again and no entry is lost. A file larger than sweepMaxBytes was not
+// written by the daemon and is left alone.
 func SweepBlockLog(path string, cutoffUnconfirmed, cutoffConfirmed, future int64) (SweepResult, error) {
 	var res SweepResult
 	f, err := openCheckedLog(path)
@@ -459,6 +461,7 @@ func SweepBlockLog(path string, cutoffUnconfirmed, cutoffConfirmed, future int64
 		os.Remove(tmp)
 		return SweepResult{}, err
 	}
+	seenUnconfirmed := false
 	err = eachLine(f, sweepMaxBytes, func(l logLine) error {
 		if l.long || l.torn {
 			res.Unreadable++
@@ -474,7 +477,7 @@ func SweepBlockLog(path string, cutoffUnconfirmed, cutoffConfirmed, future int64
 			res.Unreadable++
 		case e.Start < cutoffUnconfirmed:
 			res.Expired++
-		case e.Confirmed > 0 && e.Confirmed < cutoffConfirmed:
+		case !seenUnconfirmed && e.Confirmed > 0 && e.Confirmed < cutoffConfirmed:
 			res.ExpiredConfirmed++
 		case e.Start > future:
 			res.Future++
@@ -482,6 +485,7 @@ func SweepBlockLog(path string, cutoffUnconfirmed, cutoffConfirmed, future int64
 			res.Entries++
 			if e.Confirmed == 0 {
 				res.Unconfirmed++
+				seenUnconfirmed = true
 			}
 			res.LastStart = e.Start
 			_, err := w.Write(l.b)

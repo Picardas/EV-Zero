@@ -211,8 +211,8 @@ func TestF2_10_ConfirmedRetention(t *testing.T) {
 	cutConf := now.AddDate(0, -config.BlockLogConfirmedRetentionMonths, 0).Unix() // 2027-03-15T12:00:00Z
 
 	unconfOld := model.LogEntry{Start: unix("2026-12-15T11:30:00Z"), KWh: 1}                                         // < 6m -> dropped
-	unconfKeep := model.LogEntry{Start: unix("2026-12-15T12:00:00Z"), KWh: 1}                                        // == 6m -> kept
-	confOld := model.LogEntry{Start: unix("2027-02-01T10:00:00Z"), KWh: 1, Confirmed: unix("2027-03-15T11:59:59Z")}  // confirmed < 3m -> dropped
+	confOld := model.LogEntry{Start: unix("2026-12-15T12:00:00Z"), KWh: 1, Confirmed: unix("2027-03-15T11:59:59Z")}  // == 6m, confirmed < 3m before any kept unconfirmed -> dropped
+	unconfKeep := model.LogEntry{Start: unix("2027-02-01T10:00:00Z"), KWh: 1}                                        // kept
 	confKeep := model.LogEntry{Start: unix("2027-02-01T10:30:00Z"), KWh: 1, Confirmed: unix("2027-03-15T12:00:00Z")} // confirmed == 3m -> kept
 	// Late-confirmed: confirmed recently, but block start is > 6m old -> still dropped by 6m cap.
 	lateConfOld := model.LogEntry{Start: unix("2026-12-15T11:00:00Z"), KWh: 1, Confirmed: unix("2027-06-01T00:00:00Z")}
@@ -220,8 +220,8 @@ func TestF2_10_ConfirmedRetention(t *testing.T) {
 	p := writeLog(t, logHeader+"\n",
 		FormatLogEntry(lateConfOld)+"\n",
 		FormatLogEntry(unconfOld)+"\n",
-		FormatLogEntry(unconfKeep)+"\n",
 		FormatLogEntry(confOld)+"\n",
+		FormatLogEntry(unconfKeep)+"\n",
 		FormatLogEntry(confKeep)+"\n",
 	)
 	res, err := SweepBlockLog(p, cutUnconf, cutConf, math.MaxInt64)
@@ -237,6 +237,21 @@ func TestF2_10_ConfirmedRetention(t *testing.T) {
 	}
 	if entries[0] != unconfKeep || entries[1] != confKeep {
 		t.Errorf("kept %+v", entries)
+	}
+
+	// Out-of-order confirmation: an already-confirmed entry after an earlier kept unconfirmed
+	// entry is retained past the 3m cutoff until the earlier entry is confirmed or hits 6m.
+	outOfOrderConf := model.LogEntry{Start: unix("2027-02-01T10:30:00Z"), KWh: 2, Confirmed: unix("2027-03-01T00:00:00Z")}
+	p2 := writeLog(t, logHeader+"\n",
+		FormatLogEntry(unconfKeep)+"\n",
+		FormatLogEntry(outOfOrderConf)+"\n",
+	)
+	res2, err := SweepBlockLog(p2, cutUnconf, cutConf, math.MaxInt64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.ExpiredConfirmed != 0 || res2.Entries != 2 || res2.Unconfirmed != 1 {
+		t.Fatalf("out-of-order sweep: %+v", res2)
 	}
 }
 
@@ -315,6 +330,18 @@ func TestF3_2_ConfirmBlockLog(t *testing.T) {
 	if _, err := ConfirmBlockLog(p, map[int64]int64{s1: 0}); err == nil {
 		t.Error("zero confirm time accepted")
 	}
+
+	// Torn valid 7-field entry at EOF (no trailing newline) is preserved verbatim and never confirmed.
+	tornLine := FormatLogEntry(model.LogEntry{Start: s3 + 3600, KWh: 0.25})
+	pTorn := writeLog(t, logHeader+"\n", FormatLogEntry(model.LogEntry{Start: s1, KWh: 1.0})+"\n", tornLine)
+	resTorn, err := ConfirmBlockLog(pTorn, map[int64]int64{s1: s1 + 60, s3 + 3600: s3 + 3660})
+	if err != nil || resTorn.Updated != 1 || resTorn.Kept != 1 {
+		t.Fatalf("torn confirm = %+v %v", resTorn, err)
+	}
+	rawTorn, _ := os.ReadFile(pTorn)
+	if !strings.HasSuffix(string(rawTorn), "\n"+tornLine) {
+		t.Errorf("torn EOF line altered: %q", rawTorn)
+	}
 }
 
 func TestF2_10_SweepFutureAndRepeats(t *testing.T) {
@@ -354,6 +381,10 @@ func TestF2_10_SweepShrinksFullLog(t *testing.T) {
 	if fi, _ := os.Stat(path); fi.Size() <= config.BlockLogMaxBytes {
 		t.Fatalf("the log is not over the limit: %d bytes", fi.Size())
 	}
+	// ConfirmBlockLog also handles logs between 4 MiB and 8 MiB (sweepMaxBytes).
+	if res, err := ConfirmBlockLog(path, map[int64]int64{e1.Start: e1.Start + 60}); err != nil || res.Updated != 1 || res.Kept != n+2 {
+		t.Fatalf("confirm on >4 MiB log: %+v %v", res, err)
+	}
 	e3 := model.LogEntry{Start: start + 5400, KWh: 3}
 	if err := AppendBlockLog(path, []model.LogEntry{e3}); err == nil || !strings.Contains(err.Error(), "half-hour log is full") {
 		t.Fatalf("append to the full log: %v", err)
@@ -373,8 +404,8 @@ func TestF2_10_SweepShrinksFullLog(t *testing.T) {
 	}
 	// ReadBlockLog also reads logs between 4 MiB and 8 MiB without truncating.
 	entries, info, err := ReadBlockLog(path)
-	if err != nil || len(entries) != 3 || info.Unconfirmed != 3 || info.Truncated {
-		t.Errorf("ReadBlockLog: len=%d %+v %v", len(entries), info, err)
+	if err != nil || len(entries) != 3 || info.Unconfirmed != 2 || info.Truncated || entries[0].Confirmed != e1.Start+60 {
+		t.Errorf("ReadBlockLog: len=%d %+v entries[0]=%+v err=%v", len(entries), info, entries[0], err)
 	}
 	// A file that AppendBlockLog cannot have written is left alone.
 	huge := filepath.Join(t.TempDir(), "huge")

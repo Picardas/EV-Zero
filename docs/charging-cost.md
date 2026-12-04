@@ -114,7 +114,7 @@ The charger writes one line per closed half-hour to `/var/lib/ev-zero/halfhour.l
 | flags | letters from `s`, `d`, `c`, `u` in that order, or `-` | `s` in the standard window, `d` touched by a dispatch window, `c` over the six-hour cap, `u` holds untimed energy |
 | confirmed | `YYYY-MM-DDThh:mm:ssZ` UTC or `-` | When Home Assistant confirmed storing the block (`-` until confirmed) |
 
-Read it over SSH: `sudo cat /var/lib/ev-zero/halfhour.log`. Confirmed entries are removed **3 calendar months** after confirmation, and unconfirmed (or late-confirmed) entries are removed **6 calendar months** after the block started; the running totals in `state` are never affected.
+Read it over SSH: `sudo cat /var/lib/ev-zero/halfhour.log`. Confirmed entries are removed **3 calendar months** after confirmation (once no earlier kept unconfirmed entry precedes them), and unconfirmed (or late-confirmed) entries are removed **6 calendar months** after the block started; the running totals in `state` are never affected.
 
 `ev-zero status` shows the cost settings, totals, and backfill queue:
 

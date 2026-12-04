@@ -53,11 +53,12 @@ func subEntry(t totals, e model.LogEntry) totals {
 
 // buildBackfillBlocks walks entries backwards from endTotals (the cumulative lifetime totals right
 // after entries[len(entries)-1] closed) and emits unconfirmed BackfillBlocks ordered oldest-first.
-func buildBackfillBlocks(entries []model.LogEntry, endTotals totals) []model.BackfillBlock {
-	if len(entries) == 0 {
+// unconfirmed hints the queue capacity (and returns nil without scanning when 0).
+func buildBackfillBlocks(entries []model.LogEntry, endTotals totals, unconfirmed int) []model.BackfillBlock {
+	if len(entries) == 0 || unconfirmed <= 0 {
 		return nil
 	}
-	var q []model.BackfillBlock
+	q := make([]model.BackfillBlock, 0, unconfirmed)
 	cur := endTotals
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
@@ -78,8 +79,9 @@ func buildBackfillBlocks(entries []model.LogEntry, endTotals totals) []model.Bac
 }
 
 // computeBackfillQueue builds the startup unconfirmed backfill queue in oldest-first order from
-// halfhour.log entries, permanent lifetime totals in cost, and unlogged closed blocks.
-func computeBackfillQueue(entries []model.LogEntry, cost model.CostState, unlogged []model.LogEntry) []model.BackfillBlock {
+// halfhour.log entries, permanent lifetime totals in cost, unlogged closed blocks, and the known
+// unconfirmed entry count.
+func computeBackfillQueue(entries []model.LogEntry, cost model.CostState, unlogged []model.LogEntry, unconfirmed int) []model.BackfillBlock {
 	cur := totals{
 		offPeakKWh:  cost.OffPeakKWh,
 		peakKWh:     cost.PeakKWh,
@@ -95,7 +97,7 @@ func computeBackfillQueue(entries []model.LogEntry, cost model.CostState, unlogg
 			cur = subEntry(cur, u)
 		}
 	}
-	return buildBackfillBlocks(entries, cur)
+	return buildBackfillBlocks(entries, cur, unconfirmed)
 }
 
 // appendBackfillBlocks turns newly logged entries into oldest-first BackfillBlocks using cost
@@ -106,5 +108,5 @@ func appendBackfillBlocks(todo []model.LogEntry, cost model.CostState) []model.B
 		peakKWh:     cost.PeakKWh,
 		offPeakCost: cost.OffPeakCost,
 		peakCost:    cost.PeakCost,
-	})
+	}, len(todo))
 }

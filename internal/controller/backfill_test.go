@@ -71,7 +71,7 @@ func TestF3_1_BackfillQueueCumulativeTotals(t *testing.T) {
 		PeakCost:    1.50 + 0.45,
 		LastStart:   b4.Start,
 	}
-	q := computeBackfillQueue([]model.LogEntry{b1, b2, b3}, cost, []model.LogEntry{b4})
+	q := computeBackfillQueue([]model.LogEntry{b1, b2, b3}, cost, []model.LogEntry{b4}, 2)
 	if len(q) != 2 {
 		t.Fatalf("queue len = %d, want 2: %+v", len(q), q)
 	}
@@ -327,6 +327,14 @@ func TestF3_2_ConfirmFlushErrorRetries(t *testing.T) {
 		t.Fatalf("calls = %d, want 1", calls.Load())
 	}
 
+	// A sweep coinciding with an already-failed flush (confirmLastAt still zero before cooldown
+	// starts on the next tick) skips the sweep without issuing a duplicate confirmLog write.
+	g.r.saver.sweep(t0.Add(-180*24*time.Hour).Unix(), t0.Add(-90*24*time.Hour).Unix(), t0.Add(24*time.Hour).Unix())
+	g.r.saver.waitSwept()
+	if calls.Load() != 1 {
+		t.Fatalf("sweep retried failed confirm flush: calls = %d", calls.Load())
+	}
+
 	// Next ticks at +2 s (starts 5 s cooldown) and +4 s (2 s into cooldown) must NOT retry.
 	g.clock.Advance(2 * time.Second)
 	g.nudge()
@@ -383,25 +391,110 @@ func TestF3_2_ConfirmFlushErrorRetries(t *testing.T) {
 	}
 }
 
+func TestF3_2_ConfirmBatchAndMaxWait(t *testing.T) {
+	// (a) ConfirmFlushBatch (16): reaching 16 buffered blocks flushes immediately without clock advance.
+	var batchEntries []model.LogEntry
+	var batchState strings.Builder
+	batchState.WriteString("version=1\nmode=Off\ncost_off_peak_kwh=16.0\n")
+	for i := range config.ConfirmFlushBatch {
+		st := t0.Add(-time.Duration(config.ConfirmFlushBatch-i) * 30 * time.Minute).Unix()
+		batchEntries = append(batchEntries, model.LogEntry{Start: st, KWh: 1.0, OffPeak: true})
+	}
+	fmt.Fprintf(&batchState, "cost_last_block=%d\n", batchEntries[len(batchEntries)-1].Start)
+	g := seededRig(t, batchState.String(), batchEntries)
+	g.clock.Advance(2 * time.Hour)
+	g.start()
+	g.nudge()
+	g.r.saver.waitSwept()
+
+	first15 := make([]int64, 0, config.ConfirmFlushBatch-1)
+	for _, e := range batchEntries[:config.ConfirmFlushBatch-1] {
+		first15 = append(first15, e.Start)
+	}
+	g.do(model.ConfirmBlocks{Starts: first15})
+	g.nudge()
+	disk15, _, err := state.ReadBlockLog(g.logPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if disk15[0].Confirmed != 0 {
+		t.Fatalf("flushed below batch threshold: %+v", disk15[0])
+	}
+
+	// Confirming the 16th block hits ConfirmFlushBatch and flushes without waiting ConfirmFlushDelay.
+	g.do(model.ConfirmBlocks{Starts: []int64{batchEntries[config.ConfirmFlushBatch-1].Start}})
+	g.r.saver.waitConfirmFlushed(1)
+	disk16, info16, err := state.ReadBlockLog(g.logPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info16.Unconfirmed != 0 || len(disk16) != config.ConfirmFlushBatch {
+		t.Fatalf("batch flush incomplete: info=%+v len=%d", info16, len(disk16))
+	}
+
+	// (b) ConfirmFlushMaxWait (30s): confirmations arriving every 3s (< 5s quiet delay) still flush at 30s.
+	const totalMaxWait = 12
+	var waitEntries []model.LogEntry
+	var waitState strings.Builder
+	waitState.WriteString("version=1\nmode=Off\ncost_off_peak_kwh=12.0\n")
+	for i := range totalMaxWait {
+		st := t0.Add(-time.Duration(totalMaxWait-i) * 30 * time.Minute).Unix()
+		waitEntries = append(waitEntries, model.LogEntry{Start: st, KWh: 1.0, OffPeak: true})
+	}
+	fmt.Fprintf(&waitState, "cost_last_block=%d\n", waitEntries[len(waitEntries)-1].Start)
+	g2 := seededRig(t, waitState.String(), waitEntries)
+	g2.clock.Advance(2 * time.Hour)
+	g2.start()
+	g2.nudge()
+	g2.r.saver.waitSwept()
+
+	// Confirm block 0 at t=0, then blocks 1..9 at 3s intervals (reaching t=27s).
+	g2.do(model.ConfirmBlocks{Starts: []int64{waitEntries[0].Start}})
+	for i := 1; i < 10; i++ {
+		g2.clock.Advance(3 * time.Second)
+		g2.do(model.ConfirmBlocks{Starts: []int64{waitEntries[i].Start}})
+		g2.nudge()
+	}
+	diskMid, _, err := state.ReadBlockLog(g2.logPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diskMid[0].Confirmed != 0 {
+		t.Fatalf("flushed before ConfirmFlushMaxWait: %+v", diskMid[0])
+	}
+
+	// At t=30s (only 3s since last confirm < 5s ConfirmFlushDelay), max wait triggers flush.
+	g2.clock.Advance(3 * time.Second)
+	g2.nudge()
+	g2.r.saver.waitConfirmFlushed(1)
+	diskEnd, infoEnd, err := state.ReadBlockLog(g2.logPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if infoEnd.Unconfirmed != 2 || diskEnd[9].Confirmed == 0 || diskEnd[10].Confirmed != 0 {
+		t.Fatalf("max wait flush wrong: info=%+v disk9=%+v disk10=%+v", infoEnd, diskEnd[9], diskEnd[10])
+	}
+}
+
 func TestF2_10_ConfirmedRetention3MonthsUnconfirmed6Months(t *testing.T) {
 	now := t0
-	// All timestamps anchored to UTC now = t0 (2026-06-01T00:00:00Z).
-	oldConfStart := now.AddDate(0, -3, -5).Truncate(time.Hour)
-	oldConfAt := now.AddDate(0, -3, -1).Unix() // confirmed > 3m ago -> DROPPED
-	recentConfStart := now.AddDate(0, -3, -5).Add(30 * time.Minute).Truncate(30 * time.Minute)
-	recentConfAt := now.AddDate(0, -3, 1).Unix() // confirmed < 3m ago -> KEPT
+	// All timestamps anchored to UTC now = t0 (2026-06-01T00:00:00Z), ordered chronologically.
+	oldConfStart := now.AddDate(0, -4, 0).Truncate(time.Hour)
+	oldConfAt := now.AddDate(0, -3, -1).Unix() // confirmed > 3m ago, before any unconfirmed -> DROPPED
+	recentUnconf := now.AddDate(0, -2, 0).Truncate(time.Hour)
+	recentConfStart := now.AddDate(0, -1, 0).Truncate(time.Hour)
+	recentConfAt := now.AddDate(0, -1, 1).Unix() // confirmed < 3m ago -> KEPT
 
 	lateStart := now.AddDate(0, -6, -1).Truncate(time.Hour)
 	lateConfAt := now.AddDate(0, -1, 0).Unix() // confirmed recently, but started > 6m ago -> DROPPED
 
 	oldUnconf := now.AddDate(0, -6, -1).Add(30 * time.Minute).Truncate(30 * time.Minute) // > 6m ago -> DROPPED
-	recentUnconf := now.AddDate(0, -5, -15).Truncate(time.Hour)                          // < 6m ago -> KEPT
 
 	entries := []model.LogEntry{
 		{Start: lateStart.Unix(), KWh: 1, OffPeak: true, Confirmed: lateConfAt},
 		{Start: oldUnconf.Unix(), KWh: 1, OffPeak: true},
-		{Start: recentUnconf.Unix(), KWh: 2, OffPeak: true},
 		{Start: oldConfStart.Unix(), KWh: 1, OffPeak: true, Confirmed: oldConfAt},
+		{Start: recentUnconf.Unix(), KWh: 2, OffPeak: true},
 		{Start: recentConfStart.Unix(), KWh: 1.5, OffPeak: true, Confirmed: recentConfAt},
 	}
 	stateText := "version=1\nmode=Off\ncost_off_peak_kwh=6.5\n"
@@ -419,11 +512,39 @@ func TestF2_10_ConfirmedRetention3MonthsUnconfirmed6Months(t *testing.T) {
 	if len(kept) != 2 || kept[0].Start != recentUnconf.Unix() || kept[1].Start != recentConfStart.Unix() {
 		t.Fatalf("kept entries after 3m/6m sweep: %+v", kept)
 	}
-	if s := g.r.Latest(); s.Cost != before || s.UnconfirmedBlocks != 1 || s.NextBackfill.Entry.Start != recentUnconf.Unix() {
+	if s := g.r.Latest(); s.Cost != before || s.UnconfirmedBlocks != 1 ||
+		s.NextBackfill.Entry.Start != recentUnconf.Unix() ||
+		math.Abs(s.NextBackfill.OffPeakKWh-5.0) > 1e-6 {
 		t.Fatalf("post-sweep snapshot = %+v (cost before %+v)", s, before)
 	}
 	if !strings.Contains(g.logs.String(), "removed 2 entries older than 6 months, 1 confirmed entries older than 3 months") {
 		t.Errorf("unexpected sweep log:\n%s", g.logs)
+	}
+
+	// Out-of-order confirmed entry (>3m ago) AFTER an unconfirmed kept entry (<6m) must stay across
+	// sweeps so startup reconstruction after a restart produces identical cumulative totals.
+	unconfEarlier := now.AddDate(0, -5, -15).Truncate(time.Hour)
+	confLaterOld := now.AddDate(0, -3, -5).Truncate(time.Hour)
+	g2 := seededRig(t, "version=1\nmode=Off\ncost_off_peak_kwh=3.0\n", []model.LogEntry{
+		{Start: unconfEarlier.Unix(), KWh: 2.0, OffPeak: true},
+		{Start: confLaterOld.Unix(), KWh: 1.0, OffPeak: true, Confirmed: oldConfAt},
+	})
+	g2.start()
+	g2.nudge()
+	g2.r.saver.waitSwept()
+	g2.nudge()
+	kept2, _, err := state.ReadBlockLog(g2.logPath())
+	if err != nil || len(kept2) != 2 {
+		t.Fatalf("out-of-order sweep dropped later confirmed entry: %+v %v", kept2, err)
+	}
+	live := g2.r.Latest().NextBackfill
+	if err := g2.stop(); err != nil {
+		t.Fatal(err)
+	}
+	g2Restart := newRig(t, "", func(o *Options) { o.StatePath = g2.path })
+	reloaded := g2Restart.r.Latest().NextBackfill
+	if reloaded.Entry.Start != unconfEarlier.Unix() || math.Abs(reloaded.OffPeakKWh-live.OffPeakKWh) > 1e-6 {
+		t.Fatalf("restart shifted cumulative totals: live=%+v reloaded=%+v", live, reloaded)
 	}
 }
 

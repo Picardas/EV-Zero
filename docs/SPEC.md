@@ -1055,7 +1055,9 @@ limit). `AppendBlockLog` stops accepting new writes at 4 MiB, whereas `ReadBlock
   start in the future was found (§8.10.2), entries whose `start` is more than **6 calendar months** before
   now (`now.AddDate(0, -6, 0)` — hard cap even if unconfirmed or confirmed late) **or** confirmed entries
   whose `confirmed` timestamp is more than **3 calendar months** before now (`now.AddDate(0, -3, 0)`) are
-  removed: the kept lines are copied unchanged to a temp file, which is fsynced and renamed over the log.
+  removed (once any kept unconfirmed entry is encountered in the log, subsequent out-of-order confirmed
+  entries are retained past the 3-month cutoff until that earlier unconfirmed entry is confirmed or hits
+  the 6-month cap, preserving startup cumulative totals): the kept lines are copied unchanged to a temp file, which is fsynced and renamed over the log.
   Unreadable lines, repeated starts and entries dated more than a day in the future are dropped at that point;
   in the sweep that follows a block start in the future (§8.10.2), every entry that starts at or after the
   current half-hour is dropped. If nothing is to be removed, nothing is written. The totals are not changed.
@@ -1064,7 +1066,9 @@ limit). `AppendBlockLog` stops accepting new writes at 4 MiB, whereas `ReadBlock
   after a successful sweep, the in-memory backfill queue is filtered in place (`start >= cutoff && start <= future`).
   A state save or reboot requested during a sweep waits only for pending state writes and pending confirmations,
   not the sweep itself. A sweep still waiting when the daemon stops is not run.
-- Writes to the SD card while charging: one append and one extra state save per half-hour.
+- Writes to the SD card while charging: one append and one extra state save per half-hour, plus at most one
+  coalesced atomic confirmation rewrite (`ConfirmBlockLog`, batched at 5 s quiet / 30 s max wait / 16 blocks
+  during catch-up) while Home Assistant is online and confirming blocks.
 
 #### 8.10.5 Reporting
 
@@ -1088,7 +1092,10 @@ custom Home Assistant integration or touching `proto/api_subset.proto`:
   Pi Zero W memory budget (§2.4). Whenever `saver.writeAll` appends newly closed blocks, `appendBackfillBlocks`
   appends them to `s.queue` using the exact lifetime totals at close. When `TakeSweep` handles future-dated
   entries (§8.10.2), `dropAfter` truncates future blocks synchronously from `s.queue`, and `saver.loop` filters
-  `s.queue` in place on sweep completion so deleted future entries never shift earlier cumulative sums.
+  `s.queue` in place on sweep completion so deleted future entries never shift earlier cumulative sums; if the
+  daemon later restarts after a `dropFutureBlocks` reset while earlier unconfirmed blocks remain in `halfhour.log`,
+  startup reconstruction walks back from `CostState` (which preserves dropped future energy/cost, just like
+  `CostUnloggedMax` drops), so reconstructed sums include those dropped amounts.
 - **Wire payload (`0x2027`, `0x2028`).** **Unconfirmed Blocks** (`0x2027`) always reports the integer length
   of the queue (`0` when empty). **Next Backfill Block** (`0x2028`) renders the oldest unconfirmed block as a
   single space-separated line (max 146 bytes, well within Home Assistant's 255-byte text state limit):

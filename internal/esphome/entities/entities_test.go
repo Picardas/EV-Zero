@@ -609,13 +609,13 @@ func TestF3_BackfillEntities(t *testing.T) {
 	}
 	maxPayload := FormatBackfillPayload(model.BackfillBlock{
 		Entry: model.LogEntry{
-			Start: unpriced.Entry.Start, KWh: 99999.999999, OffPeak: false,
-			Priced: true, Rate: 10, Cost: 999999.9999,
+			Start: unpriced.Entry.Start, KWh: 1e6, OffPeak: true,
+			Priced: true, Rate: 10, Cost: 1e7,
 			Standard: true, Dispatch: true, OverCap: true, Untimed: true,
 		},
-		OffPeakKWh: 999999.999999, PeakKWh: 999999.999999, OffPeakCost: 9999999.9999, PeakCost: 9999999.9999,
+		OffPeakKWh: 1e9, PeakKWh: 1e9, OffPeakCost: 1e9, PeakCost: 1e9,
 	}, "EUR")
-	if len(maxPayload) > 146 || len(maxPayload) > 255 {
+	if len(maxPayload) != 146 || len(maxPayload) > 255 {
 		t.Errorf("maxPayload len = %d (%q)", len(maxPayload), maxPayload)
 	}
 	if got := FormatBackfillPayload(unpriced, "EUR"); !strings.Contains(got, " peak - - sdcu ") || !strings.HasSuffix(got, " EUR") {
