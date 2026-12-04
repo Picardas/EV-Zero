@@ -37,3 +37,4 @@
 - **No hard memory cap on Raspberry Pi OS.** The unit sets `MemoryMax=32M`, but Raspberry Pi OS disables the
   kernel's memory cgroup (`cgroup_disable=memory`), so systemd cannot enforce it. EV-Zero's buffers and session
   counts are fixed, and Go's `GOMEMLIMIT=12MiB` applies. Typical use is about 7 MB.
+- **Charging cost is an estimate, not a bill.** It comes from the charger's own readings and from the rates and slots it was given. See [charging-cost.md](charging-cost.md#limits).

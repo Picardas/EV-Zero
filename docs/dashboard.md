@@ -112,6 +112,51 @@ cards:
 
 The **Dispatch plan** block only shows in Smart mode and needs **Dispatch Windows**, **Next Dispatch Start** and **Next Dispatch End** enabled; delete it if you do not use Smart mode.
 
+## Charging cost charts
+
+Needs the cost entities enabled; see [Charging cost](charging-cost.md).
+
+```yaml
+type: vertical-stack
+cards:
+  - type: grid
+    columns: 2
+    square: false
+    cards:
+      - type: tile
+        entity: sensor.eo_mini_pro_2_session_cost
+        name: Session cost
+      - type: tile
+        entity: sensor.eo_mini_pro_2_price_band
+        name: Price band
+  - type: statistics-graph
+    title: Charging energy per day
+    entities:
+      - entity: sensor.eo_mini_pro_2_off_peak_energy
+        name: Off-peak
+      - entity: sensor.eo_mini_pro_2_peak_energy
+        name: Peak
+    stat_types:
+      - change
+    period: day
+    chart_type: bar
+    days_to_show: 14
+  - type: statistics-graph
+    title: Charging cost per day
+    entities:
+      - entity: sensor.eo_mini_pro_2_off_peak_cost
+        name: Off-peak
+      - entity: sensor.eo_mini_pro_2_peak_cost
+        name: Peak
+    stat_types:
+      - change
+    period: day
+    chart_type: bar
+    days_to_show: 14
+```
+
+A total cost per day is the sum of the two bars; add a Home Assistant *Combine the state of several sensors* helper if you want it as one number.
+
 ## Different times on different days
 
 EV-Zero's two timers repeat every day. EO's original app had a weekly schedule; to get one, let a Home

@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| Version | 0.6 |
+| Version | 0.7 |
 | Status | Describes the implementation in this repository. Behaviour changes update this document in the same commit. |
-| Date | 2026-12-03 |
+| Date | 2026-12-04 |
 
 EV-Zero is a single, statically linked **Go** daemon for the **EO Mini Pro 2** EV charger (Raspberry Pi Zero W).
 It drives the charger's controller board over the on-board RS-485 link. It exposes control **only** through the
@@ -42,6 +42,7 @@ EO Charging.
 | D11 | Clock trust | Timer mode follows its windows while the clock is **trusted**: an NTP sync was observed on the current boot within the last 7 days, by `CLOCK_BOOTTIME`, and the record survives daemon restarts but not reboots. With an untrusted clock, Timer mode **fails open** after a 5 min boot grace and charges at the board maximum, without the randomised start delay. The Clock Synced entity reports trust (§8.1.1). |
 | D12 | Reboot from HA | A **Restart** button (key 0x1060, as ESPHome's restart button) reboots the Pi, so neither SSH nor the breaker is needed. The daemon stays unprivileged: it creates a request file, and a path-activated helper unit with `SuccessAction=reboot` has systemd reboot cleanly (§8.8). No polkit, no sudo, no setuid. The charge stops first. No "restart service only" button. |
 | D13 | Smart mode and Boost | A fourth mode, **Smart**, supplies power inside dispatch windows that Home Assistant passes on through an ESPHome action: at most 16, saved in the state file, each used once. With no current or future window it is Timer mode; with an untrusted clock it follows D11. A **Boost** switch supplies power now in Timer and Smart; it is never saved and ends by itself (§8.9). |
+| D14 | Charging cost | Energy is also recorded in UTC half-hour blocks. Each block is off-peak or peak (the standard window, the dispatch windows held, an optional six-hour rule) and priced with two rates held on the charger. Totals are kept in the state file and one line per block in a log kept for 6 months (§8.10). Cost never affects charging: the six-hour rule only prices energy. An estimate, not a bill. |
 
 ### 0.2 Scope
 
@@ -62,6 +63,7 @@ EO Charging.
 2. Core functions:
    - Off / On / Timer / Smart modes and a Boost switch;
    - two daily timers that can cross midnight;
+   - an estimate of charging cost, off-peak and peak (§8.10);
    - live measurements and diagnostics in HA.
 3. Safety first:
    - validate every board reply;
@@ -226,7 +228,7 @@ ev-zero/
   tools/                  esphome_client.py (independent interop client)
   tools/image-builder/    build-image.sh, chroot-setup.sh, verify-image.sh: ready-to-flash SD card image
                           (README inside)
-  docs/                   SPEC.md, install.md, limitations.md, dashboard.md, smart-mode.md
+  docs/                   SPEC.md, install.md, limitations.md, dashboard.md, smart-mode.md, charging-cost.md
   docs/reference/         pinned ESPHome api.proto; test vectors and their generators (read directly by tests)
   .github/workflows/ci.yml
 ```
@@ -1735,6 +1737,7 @@ It is idempotent and runs with `set -euo pipefail`.
    ESPHome with the charger's IP address and port 6053.
 2. Use the entities in dashboards, automations and the Energy dashboard, e.g. `sensor.eo_mini_pro_2_total_energy`.
    Smart mode's set-up, with its automations, is in `docs/smart-mode.md`; the entities it adds are disabled by default (§9.6, Dis column).
+   Charging cost is described for the user in `docs/charging-cost.md`; its entities are disabled by default too.
 
 ### 12.5 Wi-Fi watchdog and reboot policy
 
@@ -2057,6 +2060,7 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | 20 | Smart mode: send a list from Home Assistant, then clear it. | With the list, power starts within 20 s of a window's start and stops within 20 s of its end; with the list cleared the charger follows its timers. |
 | 21 | Boost: switch it on in Smart outside a window; then stop the car taking power, and separately unplug it. | Power within 20 s; Boost turns itself off about 5 min after the car stops taking power, and on unplug. |
 | 22 | Power cut in Smart mode with the car plugged in and Wi-Fi off. | No power for 5 min, then power; with Wi-Fi back, the list or the timers decide again. |
+| 23 | Charging cost: charge across a half-hour boundary with both rates set. | The half-hour log gains one line per block, Off-Peak or Peak Energy rises by the block's energy when it closes, and the cost is energy × rate to the precision shown. |
 
 After the tests, a **24-hour soak** in normal use: `make device-check` OK, `systemctl --failed` empty, no watchdog
 level in the journal, RSS within §2.4, `rs485_errors` stable.
@@ -2118,6 +2122,7 @@ inside the image root, never on the build host.
 | R16 | What the charger board connects to GPIO14/15 (UART0 TXD/RXD) is unverified; with `disable-bt` the firmware would enable the PL011 UART and a serial console there, transmitting boot and login output into an unknown circuit | Belts-and-braces: `enable_uart=0` whenever Bluetooth is disabled, serial `console=` tokens stripped from `cmdline.txt` (saved in `/usr/local/share/ev-zero/cmdline-serial-console`), `hciuart` drop-in, `--keep-bt` restores the stock state; `device-check.sh` reads the pin functions, `/proc/cmdline`, `cmdline.txt` and active `serial-getty@*` units; commissioning test 11; fall back to `dtparam=uart0=off` if the pins still show ALT0 |
 | R17 | Unbinding and rebinding the brcmfmac SDIO functions (level 2.5) hits a kernel or driver fault (oops, hang, chip not returning) on some kernel | Only after 9 failed checks, or after 6 when level 2 leaves wlan0 neither connected nor associated (§12.5), at most 3 per outage; strict validation of the SDIO functions (never the MMC host); descending unbind, ascending bind; `rebind-pending` marker, exit trap and `restore_pending` rebind; the guarded reboot at check 12 remains the fallback, and `--hw-watchdog` catches a kernel hang; `WATCHDOG_DRIVER_RESET=no` in a drop-in turns it off; commissioning test 16 |
 | R18 | Smart mode relies on Home Assistant and the supplier's integration to deliver the plan; an integration change, a wrong automation or a long outage leaves the charger with a stale or empty list | With no window held Smart is Timer mode (§8.9.2), so a set timer still charges the car; the documented notification reports "no plan"; the list, its count and when it last arrived are entities and `status` lines; an invalid list never replaces a good one |
+| R19 | The cost rules (band of a half-hour, the six-hour rule, rounding) are a reading of the supplier's tariff and have not been checked against bills; the board's readings differ from the meter's | It is presented everywhere as an estimate; the six-hour rule is a switch, off by default; each block's band, rate and flags are in the half-hour log, so a bill can be compared block by block |
 
 ---
 
@@ -2156,6 +2161,7 @@ inside the image root, never on the build host.
     - not compliant with the Smart Charge Points Regulations;
   - `dashboard.md`: the dashboard card and example charts;
   - `smart-mode.md`: Smart mode and Boost for the user, with the Home Assistant automations (placeholders only, no real ids);
+  - `charging-cost.md`: charging cost for the user: set-up, how a half-hour is priced, limits, the half-hour log;
   - `reference/`: the pinned ESPHome proto files with their provenance, and the test vectors with the
     generators that produce them.
 - **`tools/image-builder/README.md`:** host setup (Linux, WSL2, qemu-user-static), the validate-only `-n` run,
