@@ -27,6 +27,12 @@ const (
 	KeyRandomStartDelay       = 0x1050
 	KeyRestart                = 0x1060
 	KeyBoost                  = 0x1070
+	KeyPeakRate               = 0x1080
+	KeyOffPeakRate            = 0x1081
+	KeyOffPeakStart           = 0x1082
+	KeyOffPeakEnd             = 0x1083
+	KeyCurrency               = 0x1084
+	KeySixHourRule            = 0x1085
 	KeyChargerState           = 0x2001
 	KeyChargingCurrent        = 0x2002
 	KeyMainsVoltage           = 0x2003
@@ -39,6 +45,13 @@ const (
 	KeyNextDispatchEnd        = 0x2011
 	KeyDispatchWindows        = 0x2012
 	KeyDispatchesLastReceived = 0x2013
+	KeyRatesLastSet           = 0x2026
+	KeyOffPeakEnergy          = 0x2020
+	KeyPeakEnergy             = 0x2021
+	KeyOffPeakCost            = 0x2022
+	KeyPeakCost               = 0x2023
+	KeySessionCost            = 0x2024
+	KeyPriceBand              = 0x2025
 	KeyCableConnected         = 0x3001
 	KeyVehicleConnected       = 0x3002
 	KeyChargingActive         = 0x3003
@@ -69,6 +82,20 @@ func stamp(unix int64) State {
 		return missing
 	}
 	return text(model.FormatTime(unix))
+}
+
+// rate is a tariff rate, missing until it has been set (SPEC §8.10.1).
+func rate(peak bool) func(s *model.Snapshot) State {
+	return func(s *model.Snapshot) State {
+		t := s.Settings.Tariff
+		switch {
+		case peak && t.PeakSet:
+			return num(t.PeakRate)
+		case !peak && t.OffPeakSet:
+			return num(t.OffPeakRate)
+		}
+		return missing
+	}
 }
 
 // board gates a value on controller_connected (SPEC §9.5).
@@ -252,4 +279,65 @@ var table = []Entity{
 	{Key: KeyDispatchesLastReceived, Platform: TextSensor, Name: "Dispatches Last Received",
 		ObjectID: "dispatches_last_received", DeviceClass: "timestamp", Category: CatDiag, DisabledByDefault: true,
 		get: func(s *model.Snapshot) State { return stamp(s.DispatchesReceived) }},
+	// The cost settings (SPEC §8.10.1). {cur} in a unit is the currency held, filled in when listed.
+	{Key: KeyPeakRate, Platform: Number, Name: "Peak Rate", ObjectID: "peak_rate", Icon: "mdi:cash", Unit: "{cur}/kWh",
+		Category: CatConfig, DisabledByDefault: true,
+		Min: 0, Max: config.RateMax, Step: config.RateStep, Mode: apipb.NumberMode_NUMBER_MODE_BOX, get: rate(true)},
+	{Key: KeyOffPeakRate, Platform: Number, Name: "Off-Peak Rate", ObjectID: "off-peak_rate", Icon: "mdi:cash", Unit: "{cur}/kWh",
+		Category: CatConfig, DisabledByDefault: true,
+		Min: 0, Max: config.RateMax, Step: config.RateStep, Mode: apipb.NumberMode_NUMBER_MODE_BOX, get: rate(false)},
+	{Key: KeyOffPeakStart, Platform: Time, Name: "Off-Peak Start", ObjectID: "off-peak_start", Icon: "mdi:clock-start",
+		Category: CatConfig, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State { return clock(s.Settings.Tariff.OffPeakStart) }},
+	{Key: KeyOffPeakEnd, Platform: Time, Name: "Off-Peak End", ObjectID: "off-peak_end", Icon: "mdi:clock-end",
+		Category: CatConfig, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State { return clock(s.Settings.Tariff.OffPeakEnd) }},
+	{Key: KeyCurrency, Platform: Select, Name: "Currency", ObjectID: "currency", Icon: "mdi:cash-multiple",
+		Category: CatConfig, DisabledByDefault: true, Options: config.Currencies,
+		get: func(s *model.Snapshot) State { return text(s.Settings.Tariff.Currency) }},
+	{Key: KeySixHourRule, Platform: Switch, Name: "Six-Hour Rule", ObjectID: "six-hour_rule", Icon: "mdi:timer-sand",
+		Category: CatConfig, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State { return flag(s.Settings.Tariff.SixHourRule) }},
+	{Key: KeyRatesLastSet, Platform: TextSensor, Name: "Rates Last Set", ObjectID: "rates_last_set",
+		DeviceClass: "timestamp", Category: CatDiag, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State { return stamp(s.Settings.Tariff.RatesSetAt) }},
+	// The charging cost (SPEC §8.10.5).
+	{Key: KeyOffPeakEnergy, Platform: Sensor, Name: "Off-Peak Energy", ObjectID: "off-peak_energy", Unit: "kWh",
+		DeviceClass: "energy", StateClass: SCTotalIncreasing, Decimals: 3, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State { return num(s.Cost.OffPeakKWh) }},
+	{Key: KeyPeakEnergy, Platform: Sensor, Name: "Peak Energy", ObjectID: "peak_energy", Unit: "kWh",
+		DeviceClass: "energy", StateClass: SCTotalIncreasing, Decimals: 3, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State { return num(s.Cost.PeakKWh) }},
+	{Key: KeyOffPeakCost, Platform: Sensor, Name: "Off-Peak Cost", ObjectID: "off-peak_cost", Unit: "{cur}",
+		DeviceClass: "monetary", StateClass: SCTotal, Decimals: 2, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State {
+			if !s.Settings.Tariff.Priced() {
+				return missing
+			}
+			return num(s.Cost.OffPeakCost)
+		}},
+	{Key: KeyPeakCost, Platform: Sensor, Name: "Peak Cost", ObjectID: "peak_cost", Unit: "{cur}",
+		DeviceClass: "monetary", StateClass: SCTotal, Decimals: 2, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State {
+			if !s.Settings.Tariff.Priced() {
+				return missing
+			}
+			return num(s.Cost.PeakCost)
+		}},
+	{Key: KeySessionCost, Platform: Sensor, Name: "Session Cost", ObjectID: "session_cost", Unit: "{cur}",
+		DeviceClass: "monetary", Decimals: 2, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State {
+			if !s.SessionCostKnown {
+				return missing
+			}
+			return num(s.SessionCost)
+		}},
+	{Key: KeyPriceBand, Platform: TextSensor, Name: "Price Band", ObjectID: "price_band", Icon: "mdi:tag-outline",
+		DisabledByDefault: true,
+		get: func(s *model.Snapshot) State {
+			if s.PriceBand == model.BandUnknown {
+				return missing
+			}
+			return text(s.PriceBand.String())
+		}},
 }

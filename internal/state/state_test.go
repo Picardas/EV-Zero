@@ -60,6 +60,7 @@ func TestLoadStateFileExample(t *testing.T) {
 		VoltageCorrection: 77.8,
 		EnergyTotalKWh:    0.003731,
 		RandomStartDelay:  true, // key absent, so the default applies
+		Tariff:            model.DefaultSettings().Tariff,
 	}
 	if s != want {
 		t.Fatalf("got %+v\nwant %+v", s, want)
@@ -213,6 +214,7 @@ func TestRoundTrip(t *testing.T) {
 		VoltageCorrection: 101.25,
 		EnergyTotalKWh:    1234.567891,
 		RandomStartDelay:  false,
+		Tariff:            model.DefaultSettings().Tariff,
 	}
 	if err := saveSettings(path, in); err != nil {
 		t.Fatal(err)
@@ -356,6 +358,11 @@ func FuzzStateFile(f *testing.F) {
 	f.Add(Format(File{Settings: model.DefaultSettings(), Clock: model.ClockSync{BootID: testBootID, Boottime: time.Hour}}))
 	f.Add([]byte("mode=Smart\ndispatch=2026-12-02T23:30:00Z/2026-12-03T05:30:00Z\ndispatch=2026-12-01T01:00:00+01:00/2026-12-01T02:00:00Z\n"))
 	f.Add([]byte("dispatch=9999-12-31T22:00:00Z/9999-12-31T23:59:59Z\n"))
+	f.Add([]byte("peak_rate=0.3000\noff_peak_rate=0.0700\ncost_off_peak_kwh=12.345678\ncost_peak_kwh=3.500000\ncost_off_peak=0.8642\ncost_peak=1.0500\ncost_untimed_kwh=0.250000\ncost_last_block=1796254200\ncap_day=20261202\ncap_seconds=3600\nblock_start=1796256000\nblock_kwh=1.234567\nblock_charge_s=600\nblock_cap_s=3600\nblock_flags=du\n"))
+	f.Add([]byte("unlogged=2026-12-02T23:30:00Z 3.712345 off-peak 0.0700 0.2599 s -\nunlogged=2026-12-03T00:00:00Z 3.700000 off-peak 0.0700 0.2590 sd -\n"))
+	f.Add([]byte("cost_peak_kwh=0.0000004\n"))
+	f.Add([]byte("cost_off_peak=0.00004\n"))
+	f.Add([]byte("peak_rate=0.3000\noff_peak_rate=0.0700\nrates_set_unix=1796254200\noff_peak_start=1380\noff_peak_end=300\ncurrency=EUR\nsix_hour_rule=1\n"))
 	f.Add([]byte("mode=On\r\nt1_start=1439\r\nvoltage_correction=1e308\n=\n==\nrandom_start_delay=1"))
 	f.Fuzz(func(t *testing.T, data []byte) {
 		file, _ := Parse(data)
@@ -458,5 +465,213 @@ func TestF1_9_DispatchInvalidInFile(t *testing.T) {
 			f.Settings.Timers[0].Start != 425 || f.Settings.VoltageCorrection != 90 {
 			t.Errorf("%s: settings %+v", name, f.Settings)
 		}
+	}
+}
+
+func nonDefaultTariff() model.Tariff {
+	return model.Tariff{PeakRate: 0.3, PeakSet: true, OffPeakRate: 0.07, OffPeakSet: true,
+		RatesSetAt: 1796254200, OffPeakStart: 1380, OffPeakEnd: 300, Currency: "EUR", SixHourRule: true}
+}
+
+func TestF2_1_TariffRoundTrip(t *testing.T) {
+	s := model.DefaultSettings()
+	s.Tariff = nonDefaultTariff()
+	out := formatSettings(s)
+	got, warns := parseSettings(out)
+	if len(warns) != 0 || got != s {
+		t.Fatalf("got %+v %q\nfile %q", got, warns, out)
+	}
+	def := string(formatSettings(model.DefaultSettings()))
+	for _, k := range []string{"peak_rate", "off_peak_rate", "rates_set_unix", "off_peak_start", "off_peak_end", "currency", "six_hour_rule"} {
+		if strings.Contains(def, k+"=") {
+			t.Errorf("default settings write %s", k)
+		}
+	}
+}
+
+func TestF2_1_TariffInvalidInFile(t *testing.T) {
+	for _, line := range []string{
+		"peak_rate=-0.1", "peak_rate=10.0001", "peak_rate=NaN", "peak_rate=abc",
+		"off_peak_rate=-0.1", "off_peak_rate=10.0001", "off_peak_rate=NaN", "off_peak_rate=abc",
+		"off_peak_start=1440", "off_peak_end=1440", "currency=XXX", "currency=gbp",
+		"six_hour_rule=2", "rates_set_unix=0", "rates_set_unix=-5",
+	} {
+		s, warns := parseSettings([]byte("version=1\nmode=Timer\n" + line + "\n"))
+		if len(warns) != 1 || !strings.HasPrefix(warns[0], "state file: invalid ") {
+			t.Errorf("%s: warnings %q", line, warns)
+		}
+		want := model.DefaultSettings()
+		want.Mode = model.ModeTimer
+		if s != want {
+			t.Errorf("%s: settings %+v", line, s)
+		}
+	}
+}
+
+func costState(open bool) model.CostState {
+	c := model.CostState{OffPeakKWh: 12.345678, PeakKWh: 3.5, OffPeakCost: 0.8642, PeakCost: 1.05, UntimedKWh: 0.25,
+		LastStart: 1796254200, CapDay: 20261202, CapSeconds: 3600}
+	if open {
+		c.Open = model.Block{Start: 1796256000, KWh: 1.234567, ChargeS: 600, CapS: 3600, Dispatch: true, Untimed: true}
+	}
+	return c
+}
+
+func TestF2_10_CostStateRoundTrip(t *testing.T) {
+	for _, open := range []bool{false, true} {
+		in := File{Settings: model.DefaultSettings(), Cost: costState(open)}
+		out := Format(in)
+		got, warns := Parse(out)
+		if len(warns) != 0 || got.Settings != in.Settings || got.Cost != in.Cost {
+			t.Errorf("open=%v: got %+v %q\nfile %q", open, got.Cost, warns, out)
+		}
+	}
+	for _, flags := range []struct {
+		d, u bool
+		want string
+	}{{false, false, "-"}, {true, false, "d"}, {false, true, "u"}, {true, true, "du"}} {
+		c := costState(true)
+		c.Open.Dispatch, c.Open.Untimed = flags.d, flags.u
+		out := Format(File{Settings: model.DefaultSettings(), Cost: c})
+		if !strings.Contains(string(out), "block_flags="+flags.want+"\n") {
+			t.Errorf("flags %q missing in %q", flags.want, out)
+		}
+		if got, warns := Parse(out); len(warns) != 0 || got.Cost != c {
+			t.Errorf("flags %q: %+v %q", flags.want, got.Cost, warns)
+		}
+	}
+	zero := string(Format(File{Settings: model.DefaultSettings()}))
+	for _, k := range []string{"cost_", "cap_", "block_"} {
+		if strings.Contains(zero, k) {
+			t.Errorf("a zero cost state writes %s keys: %q", k, zero)
+		}
+	}
+}
+
+func TestF2_10_CostStateRounding(t *testing.T) {
+	for _, c := range []struct {
+		in, key string
+		want    float64
+		written bool
+	}{
+		{"cost_peak_kwh=0.0000001\n", "cost_peak_kwh", 0, false},
+		{"cost_off_peak=0.00004\n", "cost_off_peak", 0, false},
+		{"cost_peak_kwh=0.0000006\n", "cost_peak_kwh", 0.000001, true},
+		{"cap_day=20261202\ncap_seconds=12.5\n", "cap_seconds", 13, true},
+		{"cost_peak=-0\n", "cost_peak", 0, false},
+	} {
+		f, warns := Parse([]byte(c.in))
+		if len(warns) != 0 {
+			t.Errorf("%q: warnings %q", c.in, warns)
+		}
+		var got float64
+		switch c.key {
+		case "cost_peak_kwh":
+			got = f.Cost.PeakKWh
+		case "cost_off_peak":
+			got = f.Cost.OffPeakCost
+		case "cost_peak":
+			got = f.Cost.PeakCost
+		case "cap_seconds":
+			got = f.Cost.CapSeconds
+		}
+		if got != c.want || math.Signbit(got) {
+			t.Errorf("%q: loaded %v, want %v", c.in, got, c.want)
+		}
+		out := Format(f)
+		if strings.Contains(string(out), c.key+"=") != c.written {
+			t.Errorf("%q: written=%v in %q", c.in, !c.written, out)
+		}
+		f2, _ := Parse(out)
+		if !bytes.Equal(Format(f2), out) {
+			t.Errorf("%q: not a fixed point: %q then %q", c.in, out, Format(f2))
+		}
+	}
+}
+
+func TestF2_10_CostStateInvalid(t *testing.T) {
+	const rest = "t1_start=425\nvoltage_correction=90.00\nsix_hour_rule=1\n"
+	block := func(drop string, over map[string]string) string {
+		kv := map[string]string{"block_start": "1796256000", "block_kwh": "1.5", "block_charge_s": "60", "block_cap_s": "0", "block_flags": "d"}
+		for k, v := range over {
+			kv[k] = v
+		}
+		var b strings.Builder
+		for _, k := range []string{"block_start", "block_kwh", "block_charge_s", "block_cap_s", "block_flags"} {
+			if k != drop {
+				fmt.Fprintf(&b, "%s=%s\n", k, kv[k])
+			}
+		}
+		return b.String()
+	}
+	for _, c := range []struct{ name, body, warn string }{
+		{"negative kwh", "cost_peak_kwh=-1\n", "invalid cost_peak_kwh="},
+		{"NaN", "cost_peak=NaN\n", "invalid cost_peak="},
+		{"Inf", "cost_off_peak=Inf\n", "invalid cost_off_peak="},
+		{"over range", "cost_untimed_kwh=1000000001\n", "invalid cost_untimed_kwh="},
+		{"last block 0", "cost_last_block=0\n", "invalid cost_last_block="},
+		{"cap_day alone", "cap_day=20261202\n", "invalid cap_day="},
+		{"cap_seconds alone", "cap_seconds=60\n", "invalid cap_seconds="},
+		{"cap_seconds over range", "cap_day=20261202\ncap_seconds=172801\n", "invalid cap_seconds="},
+		{"block key missing", block("block_cap_s", nil), "incomplete open block (ignored)"},
+		{"block start 1801", block("", map[string]string{"block_start": "1801"}), "incomplete open block (ignored)"},
+		{"block flags x", block("", map[string]string{"block_flags": "x"}), "incomplete open block (ignored)"},
+	} {
+		f, warns := Parse([]byte("version=1\nmode=Smart\n" + c.body + rest))
+		if len(warns) == 0 || !strings.Contains(warns[0], c.warn) {
+			t.Errorf("%s: warnings %q", c.name, warns)
+		}
+		def := File{Settings: f.Settings}
+		if f.Cost != (model.CostState{}) {
+			t.Errorf("%s: cost %+v, want the default", c.name, f.Cost)
+		}
+		_ = def
+		if f.Settings.Mode != model.ModeSmart || f.Settings.Timers[0].Start != 425 || f.Settings.VoltageCorrection != 90 || !f.Settings.Tariff.SixHourRule {
+			t.Errorf("%s: another key was lost: %+v", c.name, f.Settings)
+		}
+	}
+}
+
+func TestF2_9_UnloggedInStateFile(t *testing.T) {
+	in := File{Settings: model.DefaultSettings()}
+	for _, l := range logExamples[:2] {
+		e, err := ParseLogEntry(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.Unlogged = append(in.Unlogged, e)
+	}
+	out := Format(in)
+	got, warns := Parse(out)
+	if len(warns) != 0 || !slices.Equal(got.Unlogged, in.Unlogged) {
+		t.Errorf("got %+v %q\nfile %q", got.Unlogged, warns, out)
+	}
+	if strings.Count(string(out), "unlogged=") != 2 {
+		t.Errorf("file %q", out)
+	}
+	if strings.Contains(string(Format(File{Settings: model.DefaultSettings()})), "unlogged=") {
+		t.Error("no entries, but an unlogged line")
+	}
+}
+
+func TestF2_9_UnloggedInvalid(t *testing.T) {
+	line := func(i int) string {
+		return "unlogged=" + FormatLogEntry(model.LogEntry{Start: int64(1796254200 + 1800*i), KWh: 1}) + "\n"
+	}
+	var nine strings.Builder
+	for i := 0; i < 9; i++ {
+		nine.WriteString(line(i))
+	}
+	f, warns := Parse([]byte(nine.String()))
+	if len(f.Unlogged) != 8 || len(warns) != 1 || warns[0] != "state file: too many unlogged entries (ignored)" {
+		t.Errorf("nine lines: %d kept, %q", len(f.Unlogged), warns)
+	}
+	f, warns = Parse([]byte(line(0) + "unlogged=nonsense\n" + line(1)))
+	if len(f.Unlogged) != 2 || len(warns) != 1 || !strings.HasPrefix(warns[0], "state file: invalid unlogged=") {
+		t.Errorf("a bad line: %d kept, %q", len(f.Unlogged), warns)
+	}
+	f, warns = Parse([]byte(line(0) + line(0) + line(1)))
+	if len(f.Unlogged) != 2 || len(warns) != 1 {
+		t.Errorf("a repeated start: %d kept, %q", len(f.Unlogged), warns)
 	}
 }

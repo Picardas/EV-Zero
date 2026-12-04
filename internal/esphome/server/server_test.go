@@ -106,13 +106,13 @@ func TestHelloDeviceInfoListEntities(t *testing.T) {
 		fd := r.Descriptor().Fields()
 		key := uint32(r.Get(fd.ByName("key")).Uint())
 		ent := entities.ByKey(key)
-		if ent == nil || !proto.Equal(m, ent.ListMessage()) || keys[key] {
+		if ent == nil || !proto.Equal(m, ent.ListMessage("GBP")) || keys[key] {
 			t.Fatalf("bad list entry %T %v", m, m)
 		}
 		keys[key] = true
 	}
-	if len(keys) != 39 {
-		t.Fatalf("listed %d entities, want 39", len(keys))
+	if len(keys) != 52 {
+		t.Fatalf("listed %d entities, want 52", len(keys))
 	}
 	if actions != 1 {
 		t.Fatalf("listed %d actions, want 1", actions)
@@ -153,8 +153,8 @@ func TestSubscribeAndCommands(t *testing.T) {
 	other := e.connectHello()
 	states := c.subscribe()
 	other.subscribe()
-	if len(states) != 37 {
-		t.Fatalf("%d states, want 37", len(states))
+	if len(states) != 50 {
+		t.Fatalf("%d states, want 50", len(states))
 	}
 	if m := states[entities.KeyChargeMode].(*apipb.SelectStateResponse); m.State != "Off" || m.MissingState {
 		t.Fatalf("charge mode %v", m)
@@ -233,7 +233,7 @@ func TestSubscribeAndCommands(t *testing.T) {
 		t.Fatalf("restart: %v", cmds)
 	}
 	// Subscribing again re-sends everything.
-	if got := c.subscribe(); len(got) != 37 {
+	if got := c.subscribe(); len(got) != 50 {
 		t.Fatal("re-subscribe")
 	}
 }
@@ -731,5 +731,101 @@ func TestF1_16_BoostRefusedIsPushedBack(t *testing.T) {
 		if i > 10 {
 			t.Fatal("no Boost push")
 		}
+	}
+}
+
+// stateFor reads messages until the state of entity key arrives.
+func stateFor(t *testing.T, c *client, key uint32) proto.Message {
+	t.Helper()
+	for i := 0; i < 20; i++ {
+		if m := c.must(2 * time.Second); stateKey(t, m) == key {
+			return m
+		}
+	}
+	t.Fatalf("no state for 0x%X", key)
+	return nil
+}
+
+func TestF2_1_SettingsCommands(t *testing.T) {
+	e := start(t, nil)
+	c := e.connectHello()
+	c.subscribe() // subscribed, but the entities are not listed: a currency change must not close it
+	c.send(&apipb.NumberCommandRequest{Key: entities.KeyPeakRate, State: 0.3})
+	if m := stateFor(t, c, entities.KeyPeakRate).(*apipb.NumberStateResponse); m.State != 0.3 || m.MissingState {
+		t.Fatalf("peak rate pushed %v", m)
+	}
+	c.send(&apipb.NumberCommandRequest{Key: entities.KeyOffPeakRate, State: 0.07})
+	if m := stateFor(t, c, entities.KeyOffPeakRate).(*apipb.NumberStateResponse); m.State != 0.07 || m.MissingState {
+		t.Fatalf("off-peak rate pushed %v", m)
+	}
+	c.send(&apipb.TimeCommandRequest{Key: entities.KeyOffPeakStart, Hour: 23})
+	if m := stateFor(t, c, entities.KeyOffPeakStart).(*apipb.TimeStateResponse); m.Hour != 23 || m.Minute != 0 {
+		t.Fatalf("off-peak start pushed %v", m)
+	}
+	c.send(&apipb.TimeCommandRequest{Key: entities.KeyOffPeakEnd, Hour: 5})
+	if m := stateFor(t, c, entities.KeyOffPeakEnd).(*apipb.TimeStateResponse); m.Hour != 5 || m.Minute != 0 {
+		t.Fatalf("off-peak end pushed %v", m)
+	}
+	c.send(&apipb.SwitchCommandRequest{Key: entities.KeySixHourRule, State: true})
+	if m := stateFor(t, c, entities.KeySixHourRule).(*apipb.SwitchStateResponse); !m.State {
+		t.Fatalf("six-hour rule pushed %v", m)
+	}
+	c.send(&apipb.SelectCommandRequest{Key: entities.KeyCurrency, State: "EUR"})
+	if m := stateFor(t, c, entities.KeyCurrency).(*apipb.SelectStateResponse); m.State != "EUR" {
+		t.Fatalf("currency pushed %v", m)
+	}
+	n := len(e.ctl.commands())
+	// Rejected values never reach the controller; the old state is pushed back.
+	c.send(&apipb.NumberCommandRequest{Key: entities.KeyPeakRate, State: 11})
+	if m := stateFor(t, c, entities.KeyPeakRate).(*apipb.NumberStateResponse); m.State != 0.3 {
+		t.Fatalf("rate 11: pushed %v", m)
+	}
+	c.send(&apipb.SelectCommandRequest{Key: entities.KeyCurrency, State: "XXX"})
+	if m := stateFor(t, c, entities.KeyCurrency).(*apipb.SelectStateResponse); m.State != "EUR" {
+		t.Fatalf("currency XXX: pushed %v", m)
+	}
+	if got := len(e.ctl.commands()); got != n {
+		t.Errorf("%d commands reached the controller, want %d", got, n)
+	}
+}
+
+// listedUnit lists the entities on c and returns the unit of the entity with key.
+func listedUnit(t *testing.T, c *client, key uint32) string {
+	t.Helper()
+	c.send(&apipb.ListEntitiesRequest{})
+	unit := ""
+	for {
+		m := c.must(2 * time.Second)
+		if _, ok := m.(*apipb.ListEntitiesDoneResponse); ok {
+			return unit
+		}
+		if n, ok := m.(*apipb.ListEntitiesNumberResponse); ok && n.Key == key {
+			unit = n.UnitOfMeasurement
+		}
+	}
+}
+
+func TestF2_1_CurrencyChangeClosesSession(t *testing.T) {
+	e := start(t, nil)
+	listed := e.connectHello()
+	if u := listedUnit(t, listed, entities.KeyPeakRate); u != "GBP/kWh" {
+		t.Fatalf("unit %q", u)
+	}
+	listed.subscribe()
+	unlisted := e.connectHello()
+	unlisted.subscribe()
+	e.ctl.update(func(s *model.Snapshot) { s.Settings.Tariff.Currency = "EUR" })
+	closedWithin(t, listed.conn, 2*time.Second)
+	e.logs.waitLog(t, "the currency changed; the entities must be listed again")
+	if n := strings.Count(e.logs.String(), "the currency changed"); n != 1 {
+		t.Errorf("%d close lines, want 1:\n%s", n, e.logs.String())
+	}
+	// The session that never listed is still open and gets the new currency.
+	if m := stateFor(t, unlisted, entities.KeyCurrency).(*apipb.SelectStateResponse); m.State != "EUR" {
+		t.Fatalf("currency pushed %v", m)
+	}
+	fresh := e.connectHello()
+	if u := listedUnit(t, fresh, entities.KeyPeakRate); u != "EUR/kWh" {
+		t.Fatalf("unit after the change %q", u)
 	}
 }

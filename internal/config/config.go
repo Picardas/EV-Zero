@@ -101,6 +101,39 @@ const (
 	BoostMinCurrentA = 1.0
 )
 
+// Charging cost (SPEC §8.10).
+const (
+	BlockLength = 30 * time.Minute
+	SixHourCap  = 6 * time.Hour
+	// SixHourMargin: a counter within this of SixHourCap counts as six hours, so that twelve fully
+	// charged half-hours reach the cap whatever the tick timing (SPEC §8.10.3).
+	SixHourMargin = time.Minute
+	// BlockFutureSlack: a block start further than this ahead of a trusted clock was recorded with a
+	// wrong clock (SPEC §8.10.2).
+	BlockFutureSlack    = 24 * time.Hour
+	RateMax             = 10.0
+	RateStep            = 0.0001
+	OffPeakStartDefault = 23*60 + 30
+	OffPeakEndDefault   = 5*60 + 30
+	CurrencyDefault     = "GBP"
+	// CostUnloggedMax bounds the closed blocks waiting to be written to the half-hour log.
+	CostUnloggedMax = 8
+)
+
+// Currencies are the ISO 4217 codes the Currency select offers, default first (SPEC §8.10.1).
+var Currencies = []string{"GBP", "EUR", "USD", "AUD", "CAD", "CHF", "DKK", "NOK", "NZD", "PLN", "SEK"}
+
+// Half-hour log (SPEC §8.10.4).
+// Retention is counted in calendar months: the cut-off is AddDate(0, -BlockLogRetentionMonths, 0) of
+// the wall clock, the same date and time six months back, which is 181 to 184 days.
+const (
+	BlockLogFileName        = "halfhour.log"
+	BlockLogMaxBytes        = 4 << 20
+	BlockLogMaxLine         = 128
+	BlockLogRetentionMonths = 6
+	BlockLogSweepEvery      = 24 * time.Hour
+)
+
 // Reboot from Home Assistant (SPEC §8.8).
 const (
 	// RebootTimeout: a request still running after this long has failed; it is withdrawn.

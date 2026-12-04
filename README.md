@@ -35,6 +35,7 @@ limited by law.
 
 - **Modes:** Off, On, Timer and Smart, with two daily timers that can cross midnight.
 - **Smart mode:** follows the charging slots your supplier plans, passed on by Home Assistant and kept on the charger; falls back to the timers when there is no plan. A Boost switch supplies power now.
+- **Charging cost:** an estimate of what charging cost, split into off-peak and peak, from two rates you set. Recorded on the charger in half-hour blocks.
 - **Randomised start delay:** 0–600 s on timer starts, on by default, with a switch to turn it off.
 - **Runs locally:** timers keep working when Home Assistant or the network is down.
 - **Home Assistant integration** via the built-in ESPHome integration: a Status line saying what the charger is
@@ -65,6 +66,7 @@ limited by law.
 - [SD Card Image Builder](tools/image-builder/README.md)
 - [Specification](docs/SPEC.md)
 - [Smart mode](docs/smart-mode.md): following planned charging slots, Boost, and the Home Assistant automations
+- [Charging cost](docs/charging-cost.md): rates, how a half-hour is priced, limits, charts
 - [Limitations](docs/limitations.md)
 - [Reference material](docs/reference/): the pinned ESPHome API definition and the test vectors
 - [Security policy](SECURITY.md)

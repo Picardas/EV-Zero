@@ -303,6 +303,8 @@ For a ready-made card with the status, mode buttons, timers and power graphs, se
 
 To follow charging slots planned by your supplier, see [Smart mode](smart-mode.md). Its extra entities are added disabled; that page says which to enable.
 
+To see an estimate of what charging costs, see [Charging cost](charging-cost.md).
+
 ### Restart from Home Assistant
 
 The device page's **Configuration** card has a **Restart** button (`button.eo_mini_pro_2_restart`). It reboots
@@ -365,7 +367,7 @@ version is kept, and you can switch back to it with:
 ssh <user>@ev-zero.local sudo /usr/local/share/ev-zero/install.sh --rollback
 ```
 
-A version before Smart mode reads `mode=Smart` in the state file as Off, with a warning in the log, and drops the dispatch list when it next saves. Set the mode again after rolling back.
+A version before Smart mode reads `mode=Smart` in the state file as Off, with a warning in the log, and drops the dispatch list, the rates and the cost totals when it next saves. The half-hour log is left as it is. Set the mode again after rolling back.
 
 ## Uninstall
 
@@ -381,4 +383,4 @@ the saved options, the NetworkManager drop-in, and the `brcmfmac` modprobe drop-
 and `cmdline.txt` are left in place, and the installer lists them (including any serial `console=` tokens EV-Zero
 previously removed from `cmdline.txt`, noting to add them back at the start of the single line if you re-enable
 the serial console): with `disable-bt` still there, removing `enable_uart=0` would put the UART back on
-GPIO14/15. `--purge` also removes the key, the state file and the identity file.
+GPIO14/15. `--purge` also removes the key, the state file, the identity file and the half-hour log.

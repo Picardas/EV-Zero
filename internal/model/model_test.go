@@ -3,6 +3,7 @@
 package model
 
 import (
+	"math"
 	"testing"
 
 	"github.com/Picardas/ev-zero/internal/config"
@@ -189,5 +190,43 @@ func TestSettingsComparable(t *testing.T) {
 	}
 	if s1 == s3 {
 		t.Error("different lists equal")
+	}
+}
+
+func TestRoundRate(t *testing.T) {
+	if got := RoundRate(0.07000000029); got != 0.07 {
+		t.Errorf("0.07000000029 -> %v", got)
+	}
+	if got := RoundRate(1.23456); got != 1.2346 {
+		t.Errorf("1.23456 -> %v", got)
+	}
+	if got := RoundRate(-0.00001); got != 0 || math.Signbit(got) {
+		t.Errorf("-0.00001 -> %v (signbit %v)", got, math.Signbit(got))
+	}
+}
+
+func TestF2_1_TariffDefaults(t *testing.T) {
+	tf := DefaultSettings().Tariff
+	if tf.OffPeakStart != 1410 || tf.OffPeakEnd != 330 || tf.Currency != "GBP" || tf.SixHourRule {
+		t.Errorf("defaults = %+v", tf)
+	}
+	if tf.PeakSet || tf.OffPeakSet || tf.RatesSetAt != 0 || tf.Priced() {
+		t.Errorf("rates set by default: %+v", tf)
+	}
+	tf.PeakSet = true
+	if tf.Priced() {
+		t.Error("Priced with only the peak rate")
+	}
+	tf.OffPeakSet = true
+	if !tf.Priced() {
+		t.Error("not Priced with both rates")
+	}
+}
+
+func TestBandString(t *testing.T) {
+	for b, want := range map[Band]string{BandUnknown: "", BandOffPeak: "off-peak", BandPeak: "peak"} {
+		if b.String() != want {
+			t.Errorf("Band(%d) = %q, want %q", b, b.String(), want)
+		}
 	}
 }

@@ -1,6 +1,6 @@
 # EV-Zero control socket transcript (daemon --mock, fresh state). One request per connection; request bytes shown with \n.
 # Format: >>> request (repr)  then the exact reply bytes. The CLI client sends argv joined by single spaces + "\n".
-# Host-dependent lines (version, clock, cpu_temp, wifi_rssi) and energy values vary between runs.
+# Host-dependent lines (version, clock, cpu_temp, wifi_rssi) and energy values, and the cost lines vary between runs.
 
 >>> 'status\n'
 version:            0.0.0-dev
@@ -33,6 +33,20 @@ boost:              off
 smart_plan:         -
 dispatches:         0
 list_received:      -
+peak_rate:          not set
+off_peak_rate:      not set
+rates_set:          -
+off_peak_window:    23:30 - 05:30
+six_hour_rule:      off
+price_band:         -
+block:              none
+energy_off_peak:    0.000 kWh
+energy_peak:        0.000 kWh
+energy_untimed:     0.000 kWh
+cost_off_peak:      -
+cost_peak:          -
+session_cost:       -
+halfhour_log:       0 entries, 0 waiting
 
 >>> 'timer\n'
 OK mode=Timer
@@ -104,6 +118,20 @@ boost:              off
 smart_plan:         -
 dispatches:         0
 list_received:      -
+peak_rate:          not set
+off_peak_rate:      not set
+rates_set:          -
+off_peak_window:    23:30 - 05:30
+six_hour_rule:      off
+price_band:         -
+block:              none
+energy_off_peak:    0.000 kWh
+energy_peak:        0.000 kWh
+energy_untimed:     0.000 kWh
+cost_off_peak:      -
+cost_peak:          -
+session_cost:       -
+halfhour_log:       0 entries, 0 waiting
 
 >>> 'on\n'
 OK mode=On
@@ -184,3 +212,17 @@ boost:              off
 smart_plan:         -
 dispatches:         0
 list_received:      -
+peak_rate:          not set
+off_peak_rate:      not set
+rates_set:          -
+off_peak_window:    23:30 - 05:30
+six_hour_rule:      off
+price_band:         -
+block:              none
+energy_off_peak:    0.000 kWh
+energy_peak:        0.000 kWh
+energy_untimed:     0.000 kWh
+cost_off_peak:      -
+cost_peak:          -
+session_cost:       -
+halfhour_log:       0 entries, 0 waiting

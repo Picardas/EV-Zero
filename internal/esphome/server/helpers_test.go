@@ -81,6 +81,20 @@ func (f *fakeController) Do(ctx context.Context, cmd model.Command) error {
 	case model.SetDispatches:
 		st.Dispatches = c.List
 		f.snap.DispatchesReceived = 1
+	case model.SetRate:
+		if c.Peak {
+			st.Tariff.PeakRate, st.Tariff.PeakSet = c.Value, true
+		} else {
+			st.Tariff.OffPeakRate, st.Tariff.OffPeakSet = c.Value, true
+		}
+	case model.SetOffPeakStart:
+		st.Tariff.OffPeakStart = c.Minute
+	case model.SetOffPeakEnd:
+		st.Tariff.OffPeakEnd = c.Minute
+	case model.SetCurrency:
+		st.Tariff.Currency = c.Code
+	case model.SetSixHourRule:
+		st.Tariff.SixHourRule = c.On
 	case model.ResetBridge:
 		f.mu.Unlock()
 		return errors.New("bridge reset debounced")
@@ -389,7 +403,7 @@ func (c *client) subscribe() map[uint32]proto.Message {
 	c.t.Helper()
 	c.send(&apipb.SubscribeStatesRequest{})
 	got := map[uint32]proto.Message{}
-	for len(got) < 37 {
+	for len(got) < 50 {
 		m := c.must(2 * time.Second)
 		got[stateKey(c.t, m)] = m
 	}

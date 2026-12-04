@@ -226,6 +226,8 @@ data:
 
 `is_enabled: false` turns the cap off. EV-Zero does not read or use the cap.
 
+If you price your charging on the charger, see the six-hour rule in [Charging cost](charging-cost.md).
+
 ## What happens when
 
 | Situation | What the charger does |

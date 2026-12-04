@@ -48,6 +48,9 @@ type harness struct {
 	logs  []LogLine
 	// wall clock at t0; zero: no wall given.
 	wall time.Time
+	// entries is every closed block, in order (SPEC §8.10); noDrain leaves them in the core's queue.
+	entries []model.LogEntry
+	noDrain bool
 }
 
 func newHarness(t *testing.T, s model.Settings, src rand.Source) *harness {
@@ -86,6 +89,10 @@ func (h *harness) tick() (uint16, Outcome) {
 	}
 	out := h.c.Apply(h.now, res)
 	h.logs = append(h.logs, h.c.TakeLogs()...)
+	if _, q := h.c.Cost(); len(q) > 0 && !h.noDrain {
+		h.entries = append(h.entries, q...)
+		h.c.MarkLogged(q[len(q)-1].Start) // as the Runner does once the log has them
+	}
 	return duty, out
 }
 
@@ -1118,6 +1125,7 @@ func TestCommands(t *testing.T) {
 		},
 		VoltageCorrection: 150,
 		RandomStartDelay:  true,
+		Tariff:            model.DefaultSettings().Tariff,
 	}
 	if c.Settings() != want || !c.Dirty() {
 		t.Fatalf("settings %+v dirty=%v", c.Settings(), c.Dirty())

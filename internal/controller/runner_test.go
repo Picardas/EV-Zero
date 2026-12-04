@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1496,4 +1497,634 @@ func TestF1_14_BoostDoesNotSurviveRestart(t *testing.T) {
 	if strings.Contains(string(b), "boost") {
 		t.Errorf("state file mentions boost:\n%s", b)
 	}
+}
+
+func TestF2_1_TariffSurvivesRestart(t *testing.T) {
+	g := newRig(t, "")
+	g.start()
+	g.nudge()
+	g.do(model.SetRate{Peak: true, Value: 0.3})
+	g.do(model.SetRate{Value: 0.07})
+	g.do(model.SetOffPeakStart{Minute: 1380})
+	g.do(model.SetOffPeakEnd{Minute: 300})
+	g.do(model.SetCurrency{Code: "EUR"})
+	g.do(model.SetSixHourRule{On: true})
+	want := g.r.Latest().Settings.Tariff
+	if !want.Priced() || want.Currency != "EUR" || !want.SixHourRule || want.OffPeakStart != 1380 {
+		t.Fatalf("tariff before stop: %+v", want)
+	}
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	g2 := newRig(t, "", func(o *Options) { o.StatePath = g.path })
+	g2.path = g.path
+	g2.start()
+	g2.nudge()
+	if got := g2.r.Latest().Settings.Tariff; got != want {
+		t.Fatalf("after restart: %+v, want %+v", got, want)
+	}
+}
+
+// chargeFor sets the fake board to charging at 0x215 (as charging does) and then advances the fake
+// clock 20 s and ticks, for d.
+func (g *rig) chargeFor(d time.Duration) {
+	g.t.Helper()
+	g.board.set(func(b *fakeBoard) { b.state, b.p1 = 12, 312 })
+	for end := g.clock.Now().Add(d); g.clock.Now().Before(end); {
+		g.clock.Advance(20 * time.Second)
+		g.step()
+	}
+}
+
+// step is one tick, then a wait for the writer goroutine. On the charger a tick is 2 s, so a save
+// has reached the disk long before the next half-hour ends. A test moves the fake clock half an hour
+// in microseconds: without the wait, a slow disk lets the next block's save replace one that is
+// still queued, and two blocks then reach the log in one append instead of two.
+func (g *rig) step() {
+	g.t.Helper()
+	g.nudge()
+	if g.r.saver != nil {
+		g.r.saver.waitWritten()
+	}
+}
+
+// restartRig stops g and returns a new started rig on the same state file, with the fake clock
+// moved on by gap and the system up for 10 min, in mode On.
+func restartRig(t *testing.T, g *rig, gap time.Duration) *rig {
+	t.Helper()
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	g2 := newRig(t, "", func(o *Options) { o.StatePath = g.path })
+	g2.path = g.path
+	g2.clock.Advance(g.clock.Now().Sub(t0) + gap)
+	g2.host.advanceBoot(10 * time.Minute)
+	g2.start()
+	g2.nudge()
+	return g2
+}
+
+func TestF2_9_OpenBlockSurvivesRestart(t *testing.T) {
+	g := newRig(t, "")
+	g.charging()
+	g.chargeFor(10 * time.Minute)
+	before := g.r.Latest().Cost.Open
+	if before.Start != t0.Unix() || before.KWh <= 0 {
+		t.Fatalf("open block before the stop: %+v", before)
+	}
+	g2 := restartRig(t, g, 10*time.Second)
+	got := g2.r.Latest().Cost.Open
+	if got.Start != before.Start || math.Abs(got.KWh-before.KWh) > 1e-6 {
+		t.Fatalf("after restart: %+v, want %+v", got, before)
+	}
+	g2.do(model.SetMode{Mode: model.ModeOn})
+	g2.chargeFor(25 * time.Minute) // past the end of the block
+	cs := g2.r.Latest().Cost
+	if cs.LastStart != before.Start {
+		t.Fatalf("LastStart %d, want %d", cs.LastStart, before.Start)
+	}
+	if cs.OffPeakKWh+cs.PeakKWh < before.KWh {
+		t.Errorf("totals %+v lost the open block of %v kWh", cs, before.KWh)
+	}
+	rise := g2.r.Latest().Settings.EnergyTotalKWh
+	if math.Abs(cs.OffPeakKWh+cs.PeakKWh+cs.Open.KWh+cs.UntimedKWh-rise) > 1e-6 {
+		t.Errorf("sum %+v, total %v", cs, rise)
+	}
+}
+
+func TestF2_10_SavedStateAgrees(t *testing.T) {
+	g := newRig(t, "")
+	g.charging()
+	g.chargeFor(70 * time.Minute)
+	for i := 0; i < 2; i++ {
+		g = restartRig(t, g, 40*time.Second)
+		g.do(model.SetMode{Mode: model.ModeOn})
+		g.chargeFor(70 * time.Minute)
+	}
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(g.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, warns := state.Parse(raw)
+	for _, w := range warns {
+		if !strings.Contains(w, state.PowerLossWarning) { // mode On is saved while charging
+			t.Fatalf("warning %q", w)
+		}
+	}
+	sum := f.Cost.OffPeakKWh + f.Cost.PeakKWh + f.Cost.Open.KWh + f.Cost.UntimedKWh
+	if f.Settings.EnergyTotalKWh <= 0 || math.Abs(sum-f.Settings.EnergyTotalKWh) > 1e-5 {
+		t.Errorf("parts %v, total %v\n%s", sum, f.Settings.EnergyTotalKWh, raw)
+	}
+}
+
+// ---- half-hour log (SPEC §8.10.4) ----
+
+// logPath is the half-hour log beside the rig's state file.
+func (g *rig) logPath() string { return filepath.Join(filepath.Dir(g.path), config.BlockLogFileName) }
+
+// logLines returns the lines of the half-hour log once the writer goroutine has finished.
+func (g *rig) logLines() []string {
+	g.t.Helper()
+	g.r.saver.waitWritten()
+	b, err := os.ReadFile(g.logPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+}
+
+// countAppends wraps appendLog with a counter; call it before start.
+func (g *rig) countAppends(fail func(n int32) bool) *atomic.Int32 {
+	var n atomic.Int32
+	g.r.saver.appendLog = func(path string, es []model.LogEntry) error {
+		if k := n.Add(1); fail != nil && fail(k) {
+			return errors.New("injected append failure")
+		}
+		return state.AppendBlockLog(path, es)
+	}
+	return &n
+}
+
+// idleFor ticks a rig with no car for d.
+func (g *rig) idleFor(d time.Duration) {
+	g.t.Helper()
+	g.board.set(func(b *fakeBoard) { b.state, b.p1 = 6, 0 })
+	for end := g.clock.Now().Add(d); g.clock.Now().Before(end); {
+		g.clock.Advance(20 * time.Second)
+		g.step()
+	}
+}
+
+func TestF2_9_OneLogWritePerBlock(t *testing.T) {
+	g := newRig(t, "")
+	appends := g.countAppends(nil)
+	var writes atomic.Int32
+	g.r.saver.write = func(path string, f state.File) error {
+		writes.Add(1)
+		return state.Save(path, f)
+	}
+	g.host.advanceBoot(10 * time.Minute)
+	g.start()
+	g.do(model.SetMode{Mode: model.ModeOn})
+	g.idleFor(2 * time.Hour)
+	if n := appends.Load(); n != 0 || len(g.logLines()) != 0 {
+		t.Fatalf("%d appends in two idle hours", n)
+	}
+	// 65 minutes of charging from 10 past the hour.
+	g.clock.Advance(10*time.Minute - time.Duration(g.clock.Now().Sub(t0)%time.Hour))
+	g.r.saver.waitWritten()
+	base := writes.Load()
+	g.chargeFor(65 * time.Minute)
+	lines := g.logLines()
+	if n := appends.Load(); n != 2 {
+		t.Fatalf("%d appends, want 2", n)
+	}
+	if len(lines) != 3 || !strings.HasPrefix(lines[0], "#") {
+		t.Fatalf("log: %q", lines)
+	}
+	var prev string
+	for _, l := range lines[1:] {
+		if len(strings.Fields(l)) != 7 || l <= prev {
+			t.Errorf("line %q (after %q)", l, prev)
+		}
+		prev = l
+	}
+	if w := writes.Load() - base; w < 2 || w > 2+5 {
+		t.Errorf("%d state writes for two blocks and the 15-minute saves", w)
+	}
+}
+
+func TestF2_9_LogWriteFailsThenRecovers(t *testing.T) {
+	g := newRig(t, "")
+	appends := g.countAppends(func(n int32) bool { return n == 1 })
+	var writes atomic.Int32
+	g.r.saver.write = func(path string, f state.File) error {
+		writes.Add(1)
+		return state.Save(path, f)
+	}
+	g.charging()
+	g.chargeFor(31 * time.Minute) // the 00:00 block closes, its append fails
+	b, _ := g.readState()
+	if !strings.Contains(string(b), "\nunlogged=") || g.r.Latest().Unlogged != 1 || appends.Load() != 1 {
+		t.Fatalf("after the failed append: unlogged %d, appends %d\n%s", g.r.Latest().Unlogged, appends.Load(), b)
+	}
+	base := writes.Load()
+	for i := 0; i < 10; i++ {
+		g.clock.Advance(20 * time.Second)
+		g.nudge()
+	}
+	g.r.saver.waitWritten()
+	if n := writes.Load() - base; n != 0 {
+		t.Fatalf("%d state writes caused by the failed append", n)
+	}
+	g.chargeFor(30 * time.Minute) // the next block closes: both entries are appended
+	lines := g.logLines()
+	if len(lines) != 3 || appends.Load() < 2 || lines[1] >= lines[2] {
+		t.Fatalf("log %q after %d appends", lines, appends.Load())
+	}
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = os.ReadFile(g.path)
+	if strings.Contains(string(b), "unlogged=") {
+		t.Errorf("the final state file still lists entries:\n%s", b)
+	}
+}
+
+func TestF2_9_PowerCutBetweenStateAndLog(t *testing.T) {
+	g := newRig(t, "")
+	g.countAppends(func(int32) bool { return true }) // the power fails before the log is written
+	g.charging()
+	g.chargeFor(31 * time.Minute)
+	b, _ := g.readState()
+	want, _ := state.Parse(b)
+	if len(want.Unlogged) != 1 {
+		t.Fatalf("state file:\n%s", b)
+	}
+	g2 := newRig(t, string(b))
+	appends := g2.countAppends(nil)
+	g2.host.advanceBoot(10 * time.Minute)
+	g2.start()
+	g2.nudge()
+	lines := g2.logLines()
+	if appends.Load() != 1 || len(lines) != 2 || lines[1] != state.FormatLogEntry(want.Unlogged[0]) {
+		t.Fatalf("appends %d, log %q", appends.Load(), lines)
+	}
+	cs := g2.r.Latest().Cost
+	if cs.OffPeakKWh != want.Cost.OffPeakKWh || cs.PeakKWh != want.Cost.PeakKWh {
+		t.Errorf("totals %+v, file %+v", cs, want.Cost)
+	}
+	g2.nudge()
+	g2.nudge()
+	if appends.Load() != 1 {
+		t.Errorf("%d appends after more ticks", appends.Load())
+	}
+}
+
+func TestF2_9_LogAlreadyHasEntry(t *testing.T) {
+	line := state.FormatLogEntry(model.LogEntry{Start: t0.Unix(), KWh: 1.5, OffPeak: true})
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state")
+	if err := os.WriteFile(path, []byte("version=1\nmode=Off\nunlogged="+line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logFile := "# ev-zero half-hour log v1: start kwh band rate cost flags confirmed\n" + line + "\n"
+	if err := os.WriteFile(filepath.Join(dir, config.BlockLogFileName), []byte(logFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := newRig(t, "", func(o *Options) { o.StatePath = path })
+	g.path = path
+	appends := g.countAppends(nil)
+	g.start()
+	g.nudge()
+	g.nudge()
+	g.r.saver.waitWritten()
+	if appends.Load() != 0 || g.r.Latest().Unlogged != 0 {
+		t.Errorf("appends %d, unlogged %d", appends.Load(), g.r.Latest().Unlogged)
+	}
+	if b, _ := os.ReadFile(g.logPath()); string(b) != logFile {
+		t.Errorf("the log changed: %q", b)
+	}
+}
+
+func TestF2_9_PowerCutMidBlock(t *testing.T) {
+	g := newRig(t, "")
+	g.charging()
+	g.chargeFor(80 * time.Minute) // 20 minutes into the 01:00 block, after the 15-minute save
+	g.r.saver.waitWritten()
+	stateBytes, err := os.ReadFile(g.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logBytes, err := os.ReadFile(g.logPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, warns := state.Parse(stateBytes)
+	for _, w := range warns {
+		if !strings.Contains(w, state.PowerLossWarning) {
+			t.Fatalf("warning %q", w)
+		}
+	}
+	if want.Cost.Open.Start != t0.Add(time.Hour).Unix() || want.Cost.Open.KWh <= 0 {
+		t.Fatalf("open block in the saved state: %+v", want.Cost.Open)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state")
+	if err := os.WriteFile(path, stateBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, config.BlockLogFileName), logBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g2 := newRig(t, "", func(o *Options) { o.StatePath = path })
+	g2.path = path
+	cs := g2.r.Latest().Cost
+	if cs.Open != want.Cost.Open || cs.OffPeakKWh+cs.PeakKWh < want.Cost.OffPeakKWh+want.Cost.PeakKWh {
+		t.Errorf("restored %+v, saved %+v", cs, want.Cost)
+	}
+	if b, _ := os.ReadFile(g2.logPath()); string(b) != string(logBytes) {
+		t.Errorf("the log changed")
+	}
+	if info, _ := state.ScanBlockLog(g2.logPath()); info.Entries != 2 {
+		t.Errorf("log entries %+v", info)
+	}
+}
+
+func TestF2_11_RecordsWithNoClient(t *testing.T) {
+	g := newRig(t, "")
+	g.charging()
+	g.do(model.SetRate{Peak: true, Value: 0.30})
+	g.do(model.SetRate{Value: 0.07})
+	g.chargeFor(35 * time.Minute)
+	lines := g.logLines()
+	if len(lines) != 2 {
+		t.Fatalf("log %q", lines)
+	}
+	e, err := state.ParseLogEntry(lines[1])
+	if err != nil || !e.Priced || e.Cost <= 0 || e.KWh <= 0 {
+		t.Fatalf("entry %+v %v", e, err)
+	}
+	if cs := g.r.Latest().Cost; cs.OffPeakCost+cs.PeakCost != e.Cost {
+		t.Errorf("totals %+v, entry %+v", cs, e)
+	}
+}
+
+// ---- retention sweep (SPEC §8.10.4) ----
+
+// waitSwept blocks until every sweep requested so far has run.
+func (s *saver) waitSwept() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for s.swept < s.sweeps {
+		s.cond.Wait()
+	}
+}
+
+// seededRig makes a rig whose state directory already holds a state file and a half-hour log.
+func seededRig(t *testing.T, stateText string, entries []model.LogEntry) *rig {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state")
+	if err := os.WriteFile(path, []byte(stateText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) > 0 {
+		if err := state.AppendBlockLog(filepath.Join(dir, config.BlockLogFileName), entries); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g := newRig(t, "", func(o *Options) { o.StatePath = path })
+	g.path = path
+	return g
+}
+
+// writeAll appends each block once: it leaves out what the log already holds, a failed append is not
+// a failed save, and a failed state write appends nothing (SPEC §8.10.4).
+func TestF2_9_WriteAllAppendsEachEntryOnce(t *testing.T) {
+	s := newSaver(filepath.Join(t.TempDir(), "state"))
+	var writeErr, appendErr error
+	var appended [][]int64
+	s.write = func(string, state.File) error { return writeErr }
+	s.appendLog = func(_ string, es []model.LogEntry) error {
+		var starts []int64
+		for _, e := range es {
+			starts = append(starts, e.Start)
+		}
+		appended = append(appended, starts)
+		return appendErr
+	}
+	s.lastLogged, s.logEntries = 3600, 2
+	f := state.File{Unlogged: []model.LogEntry{{Start: 3600}, {Start: 5400}, {Start: 7200}}}
+	if err := s.writeAll(f); err != nil {
+		t.Fatal(err)
+	}
+	if len(appended) != 1 || !slices.Equal(appended[0], []int64{5400, 7200}) {
+		t.Fatalf("appended %v, want one append of 5400 and 7200", appended)
+	}
+	if last, n := s.logState(); last != 7200 || n != 4 {
+		t.Errorf("log state %d, %d", last, n)
+	}
+	// The same file again: everything is in the log.
+	if err := s.writeAll(f); err != nil || len(appended) != 1 {
+		t.Errorf("second write: %v, appends %v", err, appended)
+	}
+	// A failed append is not a failed save, and the entry is not taken as logged.
+	appendErr = errors.New("disk full")
+	f.Unlogged = append(f.Unlogged, model.LogEntry{Start: 9000})
+	if err := s.writeAll(f); err != nil {
+		t.Errorf("a failed append was returned as a failed save: %v", err)
+	}
+	if last, n := s.logState(); last != 7200 || n != 4 || len(appended) != 2 {
+		t.Errorf("after the failed append: log state %d, %d, appends %v", last, n, appended)
+	}
+	// A failed state write is returned, and nothing is appended.
+	writeErr, appendErr = errors.New("read-only"), nil
+	if err := s.writeAll(f); err == nil || len(appended) != 2 {
+		t.Errorf("failed state write: %v, appends %v", err, appended)
+	}
+}
+
+func TestF2_10_SweepFromRunner(t *testing.T) {
+	now := t0
+	old := now.AddDate(0, -7, 0).Truncate(time.Hour)
+	recent := now.AddDate(0, 0, -7)
+	// Five and a half months old: inside the 6 months that are kept.
+	mid := now.AddDate(0, -5, -15).Truncate(time.Hour)
+	g := seededRig(t, "version=1\nmode=Off\n", []model.LogEntry{
+		{Start: old.Unix(), KWh: 1, OffPeak: true}, {Start: mid.Unix(), KWh: 1.5, OffPeak: true},
+		{Start: recent.Unix(), KWh: 2, OffPeak: true}})
+	var calls atomic.Int32
+	g.r.saver.sweepLog = func(p string, c, f int64) (state.SweepResult, error) {
+		calls.Add(1)
+		return state.SweepBlockLog(p, c, f)
+	}
+	before := g.r.Latest().Cost
+	g.host.advanceBoot(10 * time.Minute)
+	g.start()
+	g.nudge()
+	g.r.saver.waitSwept()
+	g.nudge()
+	if lines := g.logLines(); len(lines) != 3 || !strings.HasPrefix(lines[1], mid.Format("2006-01-02T15:04:05Z")) ||
+		!strings.HasPrefix(lines[2], recent.Format("2006-01-02T15:04:05Z")) {
+		t.Fatalf("log after the sweep: %q", lines)
+	}
+	if !strings.Contains(g.logs.String(), "half-hour log: removed 1 entries older than 6 months, 0 dated in the future and 0 unreadable lines") {
+		t.Errorf("no INF line:\n%s", g.logs)
+	}
+	if s := g.r.Latest(); s.Cost != before || s.LogEntries != 2 {
+		t.Errorf("cost %+v (was %+v), log entries %d", s.Cost, before, s.LogEntries)
+	}
+	g.clock.Advance(23 * time.Hour)
+	g.nudge()
+	g.r.saver.waitSwept()
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("%d sweeps before 24 h", n)
+	}
+	g.clock.Advance(time.Hour + time.Minute)
+	g.nudge()
+	g.r.saver.waitSwept()
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("%d sweeps after 24 h", n)
+	}
+
+	// An untrusted clock never sweeps.
+	u := seededRig(t, "version=1\nmode=Off\n", nil)
+	var ucalls atomic.Int32
+	u.r.saver.sweepLog = func(p string, c, f int64) (state.SweepResult, error) {
+		ucalls.Add(1)
+		return state.SweepBlockLog(p, c, f)
+	}
+	u.host.unsynced.Store(true)
+	u.start()
+	u.nudge()
+	u.clock.Advance(48 * time.Hour)
+	u.nudge()
+	u.r.saver.waitSwept()
+	if u.r.Latest().ClockTrusted || ucalls.Load() != 0 {
+		t.Errorf("trusted %v, %d sweeps", u.r.Latest().ClockTrusted, ucalls.Load())
+	}
+}
+
+func TestF2_10_SweepRemovesFutureEntries(t *testing.T) {
+	yesterday := t0.Add(-24 * time.Hour)
+	ahead := t0.Add(20 * time.Hour)
+	far := t0.Add(72 * time.Hour)
+	entries := []model.LogEntry{
+		{Start: yesterday.Unix(), KWh: 1, OffPeak: true},
+		{Start: ahead.Unix(), KWh: 1, OffPeak: true},
+		{Start: far.Unix(), KWh: 1, OffPeak: true}}
+	g := seededRig(t, fmt.Sprintf("version=1\nmode=On\ncost_last_block=%d\n", far.Unix()), entries)
+	g.host.advanceBoot(10 * time.Minute)
+	g.start()
+	g.nudge()
+	g.r.saver.waitSwept()
+	lines := g.logLines()
+	if len(lines) != 2 || !strings.HasPrefix(lines[1], yesterday.Format("2006-01-02T15:04:05Z")) {
+		t.Fatalf("log after the sweep: %q", lines)
+	}
+	if n := strings.Count(g.logs.String(), "more than a day ahead"); n != 1 {
+		t.Errorf("%d WRN lines", n)
+	}
+	g.clock.Advance(2 * time.Second)
+	g.nudge()
+	g.chargeFor(65 * time.Minute)
+	lines = g.logLines()
+	if len(lines) < 3 || !strings.HasPrefix(lines[1], yesterday.Format("2006-01-02T15:04:05Z")) {
+		t.Fatalf("log after charging: %q", lines)
+	}
+	seen := map[string]bool{}
+	for _, l := range lines[2:] {
+		k := strings.Fields(l)[0]
+		if seen[k] {
+			t.Errorf("start %s appended twice", k)
+		}
+		seen[k] = true
+	}
+	g.nudge()
+	if u := g.r.Latest().Unlogged; u != 0 {
+		t.Errorf("%d unlogged", u)
+	}
+}
+
+func TestF2_10_SweepDoesNotDelayReboot(t *testing.T) {
+	// (a) A blocked sweep does not hold up waitWritten.
+	g := newRig(t, "")
+	entered, release := make(chan struct{}), make(chan struct{})
+	var block atomic.Bool
+	g.r.saver.sweepLog = func(string, int64, int64) (state.SweepResult, error) {
+		if block.Load() {
+			close(entered)
+			<-release
+		}
+		return state.SweepResult{}, nil
+	}
+	released := false
+	rel := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	t.Cleanup(rel)
+	g.host.advanceBoot(10 * time.Minute)
+	g.start()
+	// The first trusted tick asks for a sweep and may also save. Let both finish, so that nothing
+	// is pending: a state write that is requested while a sweep runs does wait for it (SPEC §8.10.4),
+	// and which of the two the writer takes first on that tick is a matter of scheduling.
+	g.nudge()
+	g.r.saver.waitWritten()
+	g.r.saver.waitSwept()
+	block.Store(true)
+	g.r.saver.sweep(1, 2)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the sweep did not start")
+	}
+	done := make(chan struct{})
+	go func() { g.r.saver.waitWritten(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waitWritten waited for the sweep")
+	}
+	rel()
+	g.r.saver.waitSwept()
+
+	// (b) A sweep that is still pending when the saver closes is not run.
+	s := newSaver(filepath.Join(t.TempDir(), "state"))
+	var n atomic.Int32
+	s.sweepLog = func(string, int64, int64) (state.SweepResult, error) { n.Add(1); return state.SweepResult{}, nil }
+	s.sweep(1, 2)
+	closed := make(chan struct{})
+	go func() { s.close(); close(closed) }()
+	for i := 0; ; i++ {
+		s.mu.Lock()
+		c := s.closed
+		s.mu.Unlock()
+		if c {
+			break
+		}
+		if i > 5000 {
+			t.Fatal("close did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	s.start()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("close did not return")
+	}
+	if n.Load() != 0 {
+		t.Errorf("%d sweeps run at close", n.Load())
+	}
+}
+
+func TestF2_9_NothingLoggedWhileSweepDue(t *testing.T) {
+	s := newSaver(filepath.Join(t.TempDir(), "state"))
+	s.sweepLog = func(string, int64, int64) (state.SweepResult, error) {
+		return state.SweepResult{LastStart: 3000, Entries: 1}, nil
+	}
+	s.lastLogged, s.logEntries = 5000, 2
+	if l, n := s.logState(); l != 5000 || n != 2 {
+		t.Fatalf("before the sweep: %d, %d", l, n)
+	}
+	s.sweep(1, 2)
+	if l, n := s.logState(); l != 0 || n != 2 {
+		t.Fatalf("sweep due: %d, %d", l, n)
+	}
+	s.start()
+	s.waitSwept()
+	if l, n := s.logState(); l != 3000 || n != 1 {
+		t.Fatalf("after the sweep: %d, %d", l, n)
+	}
+	s.close()
 }

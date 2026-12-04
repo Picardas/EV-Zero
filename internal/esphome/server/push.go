@@ -22,6 +22,8 @@ type pushState struct {
 	sent       []entities.State
 	sentAt     []time.Time
 	sentSeq    []uint64
+	// listCur is the currency the entities were last listed with; empty before the first list.
+	listCur string
 }
 
 // subscribeStates sends every stateful entity's state and then pushes changes (SPEC §9.5).
@@ -83,6 +85,11 @@ func (c *session) pushSnapshot(snap *model.Snapshot, full bool, forceKey uint32,
 	// Hold the lock while queueing, so two pushes cannot reach the queue out of order.
 	defer p.mu.Unlock()
 	if !p.subscribed {
+		return
+	}
+	// Units are sent at list time, so a currency change needs a new list (SPEC §8.10.1).
+	if p.listCur != "" && snap.Settings.Tariff.Currency != p.listCur {
+		c.close("the currency changed; the entities must be listed again")
 		return
 	}
 	if !full && forceKey == 0 && snap.At.Before(p.lastAt) {

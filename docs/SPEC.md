@@ -2,9 +2,9 @@
 
 | | |
 |---|---|
-| Version | 0.6 |
+| Version | 0.7 |
 | Status | Describes the implementation in this repository. Behaviour changes update this document in the same commit. |
-| Date | 2026-12-03 |
+| Date | 2026-12-04 |
 
 EV-Zero is a single, statically linked **Go** daemon for the **EO Mini Pro 2** EV charger (Raspberry Pi Zero W).
 It drives the charger's controller board over the on-board RS-485 link. It exposes control **only** through the
@@ -42,6 +42,7 @@ EO Charging.
 | D11 | Clock trust | Timer mode follows its windows while the clock is **trusted**: an NTP sync was observed on the current boot within the last 7 days, by `CLOCK_BOOTTIME`, and the record survives daemon restarts but not reboots. With an untrusted clock, Timer mode **fails open** after a 5 min boot grace and charges at the board maximum, without the randomised start delay. The Clock Synced entity reports trust (§8.1.1). |
 | D12 | Reboot from HA | A **Restart** button (key 0x1060, as ESPHome's restart button) reboots the Pi, so neither SSH nor the breaker is needed. The daemon stays unprivileged: it creates a request file, and a path-activated helper unit with `SuccessAction=reboot` has systemd reboot cleanly (§8.8). No polkit, no sudo, no setuid. The charge stops first. No "restart service only" button. |
 | D13 | Smart mode and Boost | A fourth mode, **Smart**, supplies power inside dispatch windows that Home Assistant passes on through an ESPHome action: at most 16, saved in the state file, each used once. With no current or future window it is Timer mode; with an untrusted clock it follows D11. A **Boost** switch supplies power now in Timer and Smart; it is never saved and ends by itself (§8.9). |
+| D14 | Charging cost | Energy is also recorded in UTC half-hour blocks. Each block is off-peak or peak (the standard window, the dispatch windows held, an optional six-hour rule) and priced with two rates held on the charger. Totals are kept in the state file and one line per block in a log kept for 6 months (§8.10). Cost never affects charging: the six-hour rule only prices energy. An estimate, not a bill. |
 
 ### 0.2 Scope
 
@@ -62,6 +63,7 @@ EO Charging.
 2. Core functions:
    - Off / On / Timer / Smart modes and a Boost switch;
    - two daily timers that can cross midnight;
+   - an estimate of charging cost, off-peak and peak (§8.10);
    - live measurements and diagnostics in HA.
 3. Safety first:
    - validate every board reply;
@@ -204,8 +206,8 @@ ev-zero/
     logx/                 levelled stderr logger plus ring buffer (SubscribeLogs)
     model/                shared types: modes, settings, commands, Snapshot
     eoproto/              PURE: MCU frames, reply validation, record parse, conversions, state names
-    controller/           core.go is PURE (modes, timers, Smart mode, Boost, hold-off, safety, energy); runner.go is the goroutine
-    state/                state file and identity file (§8.6, §8.6.1) load/save
+    controller/           core.go and cost.go are PURE (modes, timers, Smart mode, Boost, hold-off, safety, energy, half-hour blocks and cost); runner.go is the goroutine
+    state/                state file, identity file and half-hour log (§8.6, §8.6.1, §8.10.4) load/save
     backend/              Backend interface
     backend/hw/           spidev, GPIO chardev v2, SC16IS7xx
     backend/mock/         simulated board with scenarios, and a simulated clock (§13.3)
@@ -226,14 +228,14 @@ ev-zero/
   tools/                  esphome_client.py (independent interop client)
   tools/image-builder/    build-image.sh, chroot-setup.sh, verify-image.sh: ready-to-flash SD card image
                           (README inside)
-  docs/                   SPEC.md, install.md, limitations.md, dashboard.md, smart-mode.md
+  docs/                   SPEC.md, install.md, limitations.md, dashboard.md, smart-mode.md, charging-cost.md
   docs/reference/         pinned ESPHome api.proto; test vectors and their generators (read directly by tests)
   .github/workflows/ci.yml
 ```
 
 ### 3.3 Code rules
 
-- `eoproto` and `controller/core.go` do **no I/O**. Time and inputs are passed in. They are table-tested.
+- `eoproto`, `controller/core.go` and `controller/cost.go` do **no I/O**. Time and inputs are passed in. They are table-tested.
 - Formatting is `gofmt`. `go vet` and `staticcheck` must be clean. Errors are wrapped with `%w`. Library code
   never panics; `main` alone decides exit codes.
 - **Comments** follow the Go doc-comment conventions (go.dev/doc/comment):
@@ -298,6 +300,7 @@ Exit codes:
 | `/etc/ev-zero/noise.key` | root:root 0600, directory 0700 | Base64 32-byte PSK plus newline. Delivered via `LoadCredential`. |
 | `/var/lib/ev-zero/state` | ev-zero 0600 (StateDirectory 0700) | State file (§8.6) |
 | `/var/lib/ev-zero/identity` | ev-zero 0600 (StateDirectory 0700) | wlan0's permanent MAC (§8.6.1). Written only by the daemon on the charger, never in a built image. |
+| `/var/lib/ev-zero/halfhour.log` | ev-zero 0600 (StateDirectory 0700) | Half-hour log of charging (§8.10.4). Kept by an uninstall, removed with --purge. |
 | `/run/ev-zero/ctrl.sock` | ev-zero, socket 0660 in directory 0750 | Control socket |
 | `/run/ev-zero/reboot-request` | ev-zero 0600, empty | Reboot request, removed by `ev-zero-reboot.service` (§8.8) |
 | `/etc/systemd/system/ev-zero-reboot.{path,service}` | root 0644 | Reboot helper units (§8.8, §12.2) |
@@ -502,7 +505,7 @@ A tick runs every **2000 ms**, and immediately after any accepted command. Each 
    - `clock_synced` (raw): `unix.Adjtimex` with modes 0 reports synced iff `ret != TIME_ERROR` and `STA_UNSYNC`
      is clear. It feeds clock trust (§8.1.1), which gives `clock_trusted` and `fail_open`.
    - local minute-of-day from `time.Now().In(time.Local)` (`/etc/localtime` or `$TZ`).
-   - the wall-clock time of the tick, used only while the clock is trusted: for dispatch windows (§8.9).
+   - the wall-clock time of the tick, used only while the clock is trusted: for dispatch windows (§8.9) and half-hour blocks (§8.10).
    - every 10 s: CPU temperature (`/sys/class/thermal/thermal_zone0/temp` ÷ 1000) and Wi-Fi RSSI (the
      `wlan0` level in `/proc/net/wireless`). Unreadable values become missing.
 2. **Desired state:**
@@ -524,6 +527,8 @@ A tick runs every **2000 ms**, and immediately after any accepted command. Each 
 4. **Duty:** `duty = applied ? target_duty : 0`. Then poll (§8.3).
 5. Update measurements and energy (§8.5), and publish a Snapshot.
 6. `sd_notify WATCHDOG=1` on every tick, even when the poll failed. It proves the loop is alive.
+
+Charging cost (§8.10) is not an input to these steps: the six-hour rule and the price band never change `desired` or `applied`.
 
 #### 8.1.1 Clock trust (D11)
 
@@ -673,8 +678,10 @@ start on round times do not all switch on at the same moment.
 - **Power** = V × I.
 - **Energy:** if `charging_active && 0 < dt ≤ 30 s && power > 0`, add `power/1000 × dt_h` to both the session
   and the total counters.
+- **Half-hour blocks:** every amount added to the total is also booked to a half-hour block or held as untimed energy
+  (§8.10.2).
 - **Session energy** resets on the rising edge of `vehicle_connected`.
-- **Persistence of the total:** every 15 min while it has changed, on the falling edge of `charging_active`, and
+- **Persistence of the total:** every 15 min while it has changed, on the falling edge of `charging_active`, when a half-hour block closes (§8.10.4), and
   on shutdown.
 
 ### 8.6 State file
@@ -695,6 +702,28 @@ energy_total_kwh=%.6f          (0..1e9)
 random_start_delay=0|1         (default 1 when absent)
 dispatch=<start>/<end>         (one line per held window, none when the list is empty; times as
                                 2026-12-02T23:30:00Z; §8.9.1)
+peak_rate=%.4f                 (0..10; written only once set; §8.10.1)
+off_peak_rate=%.4f             (0..10; written only once set)
+rates_set_unix=<int>           (written only if known)
+off_peak_start=<0..1439>       (written only if not 1410, the default)
+off_peak_end=<0..1439>         (written only if not 330, the default)
+currency=<code>                (written only if not GBP, the default)
+six_hour_rule=1                (written only if on; 0 is also read)
+cost_off_peak_kwh=%.6f         (0..1e9; each of the five cost_* keys below is written
+cost_peak_kwh=%.6f              only if greater than 0)
+cost_off_peak=%.4f
+cost_peak=%.4f
+cost_untimed_kwh=%.6f
+cost_last_block=<unix>         (written only if not 0)
+cap_day=<yyyymmdd>             (written only if not 0)
+cap_seconds=%.0f               (0..172800; written only with cap_day)
+block_start=<unix>             (the open block; the five block_* keys are written together,
+block_kwh=%.6f                  only while a block is open; block_start must be a multiple
+block_charge_s=%.0f             of 1800, block_charge_s and block_cap_s 0..172800)
+block_cap_s=%.0f
+block_flags=<flags>            (d, u, du or -)
+unlogged=<log line>            (one line per closed block not yet in the half-hour log, at most 8,
+                                oldest first; the line format of §8.10.4)
 clock_sync_boot_id=<uuid>      (optional, §8.1.1; lower-case UUID as in /proc/sys/kernel/random/boot_id)
 clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole seconds, floored)
 ```
@@ -708,6 +737,13 @@ clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole s
   empty. If any line is invalid, or there are more than 16, the whole list is ignored with one warning. A
   file without the key, such as one from an earlier EV-Zero, loads with an empty list and no warning. An
   earlier EV-Zero ignores the key, and reads `mode=Smart` as invalid: it starts in Off with a warning.
+- **Cost settings** (§8.10.1). A key at its default is not written, so with the cost settings unused the file
+  is what an earlier EV-Zero writes. An invalid value of any of these keys keeps the default and logs the
+  usual warning. `Format(Parse(x))` is a fixed point, so each rate is rounded to 4 decimals when it is read
+  and `-0` becomes `0`.
+- **Cost state.** The `cost_*`, `cap_*` and `block_*` keys hold the totals, the six-hour counter and the open block
+  (§8.10). `cap_day` and `cap_seconds` are used only together, and the five `block_*` keys only as a complete group.
+  Each number is rounded, when read, to the precision it is written with.
 
 - Unknown keys are ignored.
 - An invalid value keeps the default and logs a warning.
@@ -722,7 +758,7 @@ clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole s
   back although the change was applied. Writes happen one at a time, in order; a state still waiting to be
   written is replaced by a newer one. A failed write marks the state dirty again, so it is retried with the
   next periodic save and at shutdown. A reboot from HA (§8.8) and shutdown (§8.7) wait for the writes to
-  finish.
+  finish. The same goroutine appends to the half-hour log and runs its retention sweep (§8.10.4).
 
 #### 8.6.1 Identity file
 
@@ -852,7 +888,7 @@ Home Assistant passes on (§9.6.2). The charger never fetches them itself.
 - **Saved only on change.** The state file (§8.6) is written when a received list, after pruning, differs
   from the held one. Pruning alone does not write: the file may hold ended windows, which are dropped
   again after a restart. While the clock is not trusted nothing is pruned and the list is not used.
-- The list decides charging **only in Smart mode**.
+- The list decides charging **only in Smart mode**. It also marks half-hour blocks for the price band, in every mode (§8.10.3).
 - **Dispatches Last Received** is the time a valid list last arrived, changed or not. It is not saved.
 
 #### 8.9.2 Desired state
@@ -893,6 +929,140 @@ Home Assistant passes on (§9.6.2). The charger never fetches them itself.
 - When Boost ends, the mode's rules apply from the next tick, subject to the hold-off. Inside a dispatch
   or timer window power continues with no gap.
 - Each start and end logs one INF line naming the reason.
+
+### 8.10 Charging cost
+
+The charger estimates what its charging cost. It is an estimate from the board's voltage and current
+readings, not a bill.
+
+#### 8.10.1 Price data
+
+Held in the state file (§8.6): a **peak rate** and an **off-peak rate** (per kWh including VAT, 0 to 10,
+4 decimals, each unset until first set), the **standard off-peak window** (start and end as minutes of
+the local day, default 23:30–05:30, with the timer rules of §8.2), the **currency** (one of `GBP`, `EUR`,
+`USD`, `AUD`, `CAD`, `CHF`, `DKK`, `NOK`, `NZD`, `PLN`, `SEK`; default `GBP`), the **six-hour rule** switch
+(default off) and the dispatch list (§8.9.1).
+
+- **Rates Last Set** moves on every accepted rate command, to the current time, or to unknown if the
+  clock is not trusted. The charger makes no judgement about how old the rates are.
+- Changing the currency relabels the totals; it does not convert or reset them. Because units are sent
+  when the entities are listed, the API sessions are closed so that Home Assistant lists them again.
+
+#### 8.10.2 Half-hour blocks
+
+- Energy (§8.5) is also recorded in **half-hour blocks**. A block is a UTC half-hour, identified by its
+  start; in a zone whose offset is a multiple of 30 minutes that is :00 and :30 local time.
+- A block is **opened** when energy first accrues in its half-hour, so a block without charging does not
+  exist. It is **closed** at the first tick at or after its end, also after a restart.
+- Blocks are opened only while the clock is trusted (§8.1.1), and only with a start later than the last
+  closed block's. If the clock steps back, energy keeps going into the open block.
+- **Untimed energy.** Energy that accrues while no block can be opened (the clock is not trusted, or it
+  has stepped back so that the current half-hour is not later than the last closed block) is held as
+  untimed. At the first tick on which a block can be opened it is added to that block, which is flagged
+  and priced at peak, with a WRN log.
+- **A block start in the future.** If the last closed block, the open block or a block waiting for the
+  log (§8.10.4) starts more than a day ahead of a trusted clock, the clock was wrong when it was recorded.
+  One WRN is logged, the open block's energy becomes untimed, and blocks are opened again from the current
+  half-hour. Blocks waiting for the log that start at or after the current half-hour are dropped from the
+  waiting list, and the log is swept at once with the same limit (§8.10.4), so that the log restarts from
+  the same point. The totals keep the energy of those blocks.
+- **Totals** (off-peak and peak energy, off-peak and peak cost) are sums over closed blocks and are never
+  reset. In every saved state, off-peak energy + peak energy + the open block + untimed energy equals the
+  rise in the total energy since cost recording began, to the precision of the file.
+
+#### 8.10.3 Band and price
+
+When a block closes, with the settings held at that moment:
+
+1. **Standard:** any of the block's 30 minutes is inside the standard off-peak window (local time).
+2. **Dispatch:** on some tick in that half-hour, or when a list was accepted in it, a held dispatch window
+   had `start ≤ now` and `end >` the half-hour's start. The mark is kept even if the window is dropped
+   before the block closes, and is set whether or not energy has accrued yet. Every mode.
+3. **Over the cap:** the six-hour rule is on, 1 or 2 holds, and the counter (below) was at least 6 h less
+   60 s when the block opened.
+4. The block is **off-peak** if 1 or 2 holds, it is not over the cap, and it holds no untimed energy.
+   Otherwise it is **peak**.
+5. If both rates are set, cost = energy × the band's rate, rounded to 4 decimals. Otherwise the block has
+   no cost, now or later.
+
+**Six-hour counter.** The counting day runs from 12:00 to 12:00 local time. When a block closes and 1 or
+2 holds, the seconds of ticks in which energy accrued in it, at most 1800, are added to the counter. When
+a block opens in a new counting day the counter restarts at 0. Charging in peak half-hours is not
+counted. Two consequences: timer charging inside the standard window counts, but that window alone (six
+hours by default) can never exceed the cap; and the block in which six hours is reached stays off-peak,
+so the cap can take effect one block late when the first half-hour was not charged throughout.
+
+**The six-hour rule prices energy only.** Neither the rule, its counter nor the price band is an input
+to charge control (§8.1). The rule never stops, shortens or delays charging: a timer window longer than
+six hours (§8.2), a dispatch list and Boost (§8.9) supply power to their end whether the rule is on or
+off. Only the band, and so the cost, of the later half-hours changes.
+
+**Price Band** is the band a block of the current half-hour would get now; unknown while the clock is not
+trusted.
+
+#### 8.10.4 Half-hour log and persistence
+
+The log is `halfhour.log` in the directory of the state file, mode 0600, owner as the state file. It is text, one line per closed block, fields separated by one space:
+
+```
+# ev-zero half-hour log v1: start kwh band rate cost flags confirmed
+2026-12-02T23:30:00Z 3.712345 off-peak 0.0700 0.2599 s -
+2026-12-03T00:00:00Z 3.700000 off-peak 0.0700 0.2590 sd -
+2026-12-03T14:00:00Z 1.200000 peak 0.3000 0.3600 - -
+2026-12-03T14:30:00Z 0.500000 peak - - - -
+```
+
+| Field | Format | Meaning |
+|---|---|---|
+| start | `2006-01-02T15:04:05Z`, a multiple of 30 minutes | Block start, UTC. The entry's identity. Strictly increasing down the file. |
+| kwh | `%.6f`, 0..1e6 | Energy in the block |
+| band | `off-peak` or `peak` | |
+| rate | `%.4f` (0..10), or `-` | Rate applied, per kWh; `-` if the block closed before both rates were set |
+| cost | `%.4f` (0..1e7), or `-` | kwh × rate rounded to 4 decimals; `-` exactly when rate is `-` |
+| flags | letters from `s`, `d`, `c`, `u` in that order, or `-` | `s` in the standard window, `d` touched by a dispatch window, `c` over the six-hour cap, `u` holds untimed energy |
+| confirmed | `-` | Reserved for FEAT 3 |
+
+Reading rules: lines starting with `#` and blank lines are ignored. A line needs at least 7 fields; further
+fields are ignored. A line longer than 128 bytes, one that does not parse, or one whose start is not later
+than the previous entry's is skipped and counted. Reading stops at 4 MiB. The longest valid line is 73
+bytes.
+
+- **Order on a block close.** The closed block joins a list of at most 8 "unlogged" blocks and the state
+  is saved at once: the totals, the counter, the open block and the unlogged blocks go into the state
+  file in one atomic write. Then the writer goroutine (§8.6) appends the unlogged blocks whose start is
+  later than the log's last entry, in one `write` followed by `fsync`. Blocks that reached the log are
+  left out of the next state save.
+- **After a power cut** the state file is whole (§8.6). An unlogged block in it is appended after the next
+  start unless the log already has it. At most the energy since the last save is lost: 15 minutes (§8.5).
+- **If the append fails** (full card, wrong permissions) an ERR is logged, rate-limited, and the blocks
+  stay in the unlogged list. They are tried again with the next save that happens for another reason; a
+  failed append does not by itself cause a save.
+- A log that does not end in a newline gets one before the next append, so a torn line cannot swallow a
+  good one.
+- **Retention.** At the first tick with a trusted clock after start, then every 24 h, and when a block
+  start in the future was found (§8.10.2), entries whose start is more than **6 calendar months** before
+  now (the same date and time six months back: 181 to 184 days) are removed: the kept lines are copied
+  unchanged to
+  a temp file, which is fsynced and renamed over the log. Unreadable lines, repeated starts and entries
+  dated more than a day in the future are dropped at that point; in the sweep that follows a block start
+  in the future (§8.10.2), every entry that starts at or after the current half-hour is dropped. If
+  nothing is to be removed, nothing is written. The totals are not changed. The sweep reads the whole
+  log, also what the last append wrote past 4 MiB, so a full log shrinks again without losing an entry;
+  a file of more than 8 MiB is not the daemon's and is left alone, with a warning. The sweep runs on the writer
+  goroutine: a state save or a reboot (§8.8) requested during it waits for it, at most one rewrite of the
+  log (4 MiB). While a sweep is waiting or running, no block is taken as written to the log; that is
+  decided again when it has run. A sweep still waiting when the daemon stops is not run.
+- Writes to the SD card while charging: one append and one extra state save per half-hour.
+
+#### 8.10.5 Reporting
+
+- **Off-Peak Energy, Peak Energy:** the totals over closed blocks. They trail Total Energy by the open
+  block and catch up when it closes.
+- **Off-Peak Cost, Peak Cost:** the totals over closed, priced blocks. Missing until both rates are set.
+- **Session Cost:** for the energy since Session Energy last reset: closed blocks at their rate plus the
+  open block's part at the current band's rate (the peak rate if the band is unknown). Missing until both
+  rates are set, and for the rest of a session in which a block closed without a cost. Not saved.
+- Recording does not depend on Home Assistant or the network.
 
 ---
 
@@ -965,13 +1135,13 @@ hand-maintained ID table.
 | C→S | 11 | ListEntitiesRequest | Send 12/16/17/18/49/52/61/103 per §9.6, then 41 (§9.6.2), then 19 |
 | C→S | 20 | SubscribeStatesRequest | Full snapshot, then on-change pushes (§9.5) |
 | C→S | 28 | SubscribeLogsRequest | Forward log lines at or below the requested level as 29 `{1: level, 3: message}` (there is no field 2), to that session only. On subscribe, first replay the **missed-line buffer** (§11.1), then stream live. |
-| C→S | 33 | SwitchCommandRequest | Timer enable switches, Randomised Start Delay, Boost (§8.9.3) |
+| C→S | 33 | SwitchCommandRequest | Timer enable switches, Randomised Start Delay, Boost (§8.9.3), Six-Hour Rule |
 | S→C | 41 | ListEntitiesServicesResponse | Sent once in ListEntities, after the entities: the set_dispatches action (§9.6.2) |
 | C→S | 42 | ExecuteServiceRequest | The set_dispatches action (§9.6.2). No reply. An unknown key is ignored with a DBG log. |
-| C→S | 51 | NumberCommandRequest | Voltage correction: must be finite and within 50..150, else ignored |
-| C→S | 54 | SelectCommandRequest | Exactly `Off`/`On`/`Timer`/`Smart`, else ignored |
+| C→S | 51 | NumberCommandRequest | Voltage correction (finite, 50..150) and the two rates (finite, 0..10, rounded to 4 decimals); else ignored |
+| C→S | 54 | SelectCommandRequest | Charge Mode: exactly `Off`/`On`/`Timer`/`Smart`. Currency: exactly one of its options. Else ignored |
 | C→S | 62 | ButtonCommandRequest | 0x1040: bridge reset, debounced to 5 s. 0x1060: reboot (§8.8). No reply; buttons have no state. |
-| C→S | 105 | TimeCommandRequest | hour < 24, minute < 60; seconds stored as 0 |
+| C→S | 105 | TimeCommandRequest | hour < 24, minute < 60; seconds stored as 0. Timers and the off-peak window |
 | C→S | other | including 34, 36, 38; **never implement 124/125** | DBG "ignoring unknown ESPHome msg type %d", no reply |
 
 - Unmarshalling is **permissive about unknown fields**, which protobuf-go does by default. HA 2026 sends newer
@@ -986,7 +1156,7 @@ hand-maintained ID table.
 - **After that, push on change only:**
   - Sensors: on a change at their published precision (accuracy_decimals), at most once per second.
     `cpu_temperature` and `wifi_signal` at most every 30 s.
-  - Booleans, texts, the select, switches, times and the number: immediately.
+  - Booleans, texts, the selects, switches, times and numbers: immediately.
   - Transitions into or out of `missing_state`: always.
 - **Missing while `controller_connected == 0`:**
   - charger_state, charging_current, mains_voltage, charging_power, mains_frequency;
@@ -995,10 +1165,12 @@ hand-maintained ID table.
 - **Missing because the record is too short:**
   - watchdog_* and hardware_max_current when it is shorter than 66;
   - charging_current and charging_power when it is shorter than 76.
-- **Never missing:** the energy totals, rs485_errors, controller_connected, clock_synced,
-  start_delay_remaining, status and the config entities, boost and dispatch_windows.
+- **Never missing:** the energy totals, off-peak_energy and peak_energy, rs485_errors, controller_connected, clock_synced,
+  start_delay_remaining, status and the other config entities, boost and dispatch_windows.
 - **Missing when there is nothing to show:** next_dispatch_start and next_dispatch_end with no window held;
-  dispatches_last_received until a list arrives after a start.
+  dispatches_last_received until a list arrives after a start; peak_rate and off-peak_rate until set;
+  rates_last_set while unknown; off-peak_cost and peak_cost until both rates are set; session_cost while it
+  is unknown (§8.10.5); price_band while the clock is not trusted.
 
 ### 9.6 Entities
 
@@ -1049,8 +1221,23 @@ Assistant adds it disabled.
 | 0x2011 | text_sensor | Next Dispatch End | next_dispatch_end | | | timestamp | | | | yes | End of that window |
 | 0x2012 | sensor | Dispatch Windows | dispatch_windows | mdi:calendar-clock | | | measurement | 0 | | yes | Windows held, 0–16 |
 | 0x2013 | text_sensor | Dispatches Last Received | dispatches_last_received | | | timestamp | | | 2 | yes | When a valid list last arrived (§8.9.1); missing after a restart |
+| 0x1080 | number | Peak Rate | peak_rate | mdi:cash | {cur}/kWh | | | | 1 | yes | min 0, max 10, step 0.0001, mode BOX; missing until set |
+| 0x1081 | number | Off-Peak Rate | off-peak_rate | mdi:cash | {cur}/kWh | | | | 1 | yes | As Peak Rate |
+| 0x1082 | time | Off-Peak Start | off-peak_start | mdi:clock-start | | | | | 1 | yes | Standard off-peak window, default 23:30 |
+| 0x1083 | time | Off-Peak End | off-peak_end | mdi:clock-end | | | | | 1 | yes | Default 05:30 |
+| 0x1084 | select | Currency | currency | mdi:cash-multiple | | | | | 1 | yes | Options `GBP`, `EUR`, `USD`, `AUD`, `CAD`, `CHF`, `DKK`, `NOK`, `NZD`, `PLN`, `SEK` |
+| 0x1085 | switch | Six-Hour Rule | six-hour_rule | mdi:timer-sand | | | | | 1 | yes | §8.10.3, default off |
+| 0x2026 | text_sensor | Rates Last Set | rates_last_set | | | timestamp | | | 2 | yes | Missing if unknown |
+| 0x2020 | sensor | Off-Peak Energy | off-peak_energy | | kWh | energy | total_increasing | 3 | | yes | Closed blocks (§8.10.2) |
+| 0x2021 | sensor | Peak Energy | peak_energy | | kWh | energy | total_increasing | 3 | | yes | Closed blocks |
+| 0x2022 | sensor | Off-Peak Cost | off-peak_cost | | {cur} | monetary | total | 2 | | yes | Missing until both rates are set |
+| 0x2023 | sensor | Peak Cost | peak_cost | | {cur} | monetary | total | 2 | | yes | Missing until both rates are set |
+| 0x2024 | sensor | Session Cost | session_cost | | {cur} | monetary | | 2 | | yes | §8.10.5 |
+| 0x2025 | text_sensor | Price Band | price_band | mdi:tag-outline | | | | | | yes | `off-peak` or `peak`; missing while the clock is not trusted |
 
-That is 39 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
+That is 52 entities, held as a data table in `entities`. Adding an entity takes one row plus a Snapshot field.
+
+`{cur}` in the Unit column is the currency code held (§8.10.1), filled in when the entity is listed.
 
 #### 9.6.1 Status
 
@@ -1225,6 +1412,20 @@ boost:              off
 smart_plan:         -
 dispatches:         0
 list_received:      -
+peak_rate:          not set
+off_peak_rate:      not set
+rates_set:          -
+off_peak_window:    23:30 - 05:30
+six_hour_rule:      off
+price_band:         -
+block:              none
+energy_off_peak:    0.000 kWh
+energy_peak:        0.000 kWh
+energy_untimed:     0.000 kWh
+cost_off_peak:      -
+cost_peak:          -
+session_cost:       -
+halfhour_log:       0 entries, 0 waiting
 ```
 
 - `clock_synced` reports clock **trust** (§8.1.1), not the raw adjtimex state.
@@ -1234,6 +1435,11 @@ list_received:      -
 - The lines after `api_sessions` are Smart mode's (§8.9): `boost` (`on` or `off`), `smart_plan` (`-`
   outside Smart mode; otherwise `waiting for clock`, `timer fallback` or `dispatch list`), the number of
   windows held, when a valid list last arrived, and one `dispatch_N` line per window as `START/END`.
+- The last fourteen lines are the charging cost's (§8.10): the two rates (`not set` until set) and when
+  they were last set, the standard off-peak window, the six-hour rule (`off`, or `on` with the time
+  counted and the counting day as yyyymmdd), the price band now, the open half-hour block (`none`, or its
+  start and energy), the off-peak, peak and untimed energy, the two cost totals and the session cost
+  (`-` while unknown), and the half-hour log's entries and closed blocks waiting to be written.
 
 ---
 
@@ -1416,7 +1622,7 @@ covers:
   `cmdline.txt` stay as they are, and the summary lists them (including any serial `console=` tokens EV-Zero
   previously removed from `cmdline.txt`, with instructions to add them back at the start of the single line if
   re-enabling the serial console): removing `enable_uart=0` while `disable-bt` remains would put the UART back on
-  GPIO14/15. The key, the state file and the identity file are kept unless `--purge` is also given.
+  GPIO14/15. The key, the state file, the identity file and the half-hour log are kept unless `--purge` is also given.
 
 **Pre-flight checks.** The installer refuses to continue, with a clear message, if:
 - the machine is not `armv6l`/`armv7l` running systemd;
@@ -1531,6 +1737,7 @@ It is idempotent and runs with `set -euo pipefail`.
    ESPHome with the charger's IP address and port 6053.
 2. Use the entities in dashboards, automations and the Energy dashboard, e.g. `sensor.eo_mini_pro_2_total_energy`.
    Smart mode's set-up, with its automations, is in `docs/smart-mode.md`; the entities it adds are disabled by default (§9.6, Dis column).
+   Charging cost is described for the user in `docs/charging-cost.md`; its entities are disabled by default too.
 
 ### 12.5 Wi-Fi watchdog and reboot policy
 
@@ -1692,18 +1899,19 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 | Package | Must cover |
 |---|---|
 | eoproto | Checksums. Every frame in `mcu-frames.json`, including the discover reply. Lowercase-hex rejection, garbage resync, records of length below 66, 66 and 76, non-hex fields, unknown states, amps↔duty for 0..40 A. |
-| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. Smart mode (§8.9): window truth table, fallback equal to Timer tick for tick, no delay on dispatch starts, hold-off, untrusted clock, one-shot windows, list saved only on change, list ignored outside Smart. Boost: each end condition, refusal in Off and On, not saved. |
-| state | Round-trip. Loading `state-file-example.txt`. Invalid fields, truncation, CRLF. Clock record: absent, valid, partial, invalid, floored to seconds, not written without a valid record. |
+| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. Smart mode (§8.9): window truth table, fallback equal to Timer tick for tick, no delay on dispatch starts, hold-off, untrusted clock, one-shot windows, list saved only on change, list ignored outside Smart. Boost: each end condition, refusal in Off and On, not saved. Charging cost (§8.10): split at the half-hour, 46 and 50 block days, the band table, the dispatch mark, the six-hour rule (with uneven ticks), the same result in every mode, no rates, untimed energy, clock steps, a block start in the future, the sum of §8.10.2 on every tick, Session Cost, and the six-hour rule leaving the duty unchanged tick for tick. Half-hour log: one append per block, none when idle; state first, then the log; a failed append causes no save; an entry missed by a power cut is written once after the restart; the sweep, which does not delay a reboot's state write beyond one rewrite and is not run at shutdown; a block start in the future clears the waiting list and the log from the same half-hour. |
+| state | Round-trip. Loading `state-file-example.txt`. Invalid fields, truncation, CRLF. Clock record: absent, valid, partial, invalid, floored to seconds, not written without a valid record. Tariff keys. Cost keys: round trip, rounding when read, invalid and partial groups. |
+| state (half-hour log, §8.10.4) | Line format round trip and every invalid form; scan of missing, torn, long and out-of-order lines; append creating the file, after a torn line, at the size limit; retention at the 6-month boundary with kept lines unchanged and no write when nothing is due; future-dated and repeated lines removed. |
 | state (identity, §8.6.1) | Format and parse round-trip; CRLF, blank lines and unknown keys ignored; another `version` read with a warning; invalid, multicast and all-zero `wlan_mac` dropped with a warning; atomic 0600 save; a missing file is silent. |
 | sysinfo (MAC) | wlan0's permanent address from `ETHTOOL_GPERMADDR`, else sysfs with `addr_assign_type` 0; a current, randomised address is not reported as permanent; missing interfaces. |
 | cmd/ev-zero (MAC, §9.7) | Resolution order permanent → saved → current → eth0 → none; only a permanent address is saved; a changed permanent address logs the WRN and is saved; with no MAC, port 6053 accepts and closes connections until one is found, then serves; the address in use never changes mid-run; `--mock` leaves the identity file alone. |
 | esphome/noise | Deterministic vector byte for byte (injected RNG). Interop with a flynn/noise initiator. Reject bytes. |
 | esphome/server | Each message type. Unknown-field tolerance. Oversize frames. Session and handshake limits. Backoff. Keepalive ping and close, using a fake clock. Log forwarding: level filtering, missed-line buffer (fills only while no subscriber is connected; replay order; timestamp prefix; drop summary; no duplicates across reconnects; byte and line caps). |
-| esphome/entities | 39 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. The Dis column. The set_dispatches action: listing, decoding, every invalid form of §9.6.2. |
+| esphome/entities | 52 entities, unique keys, object_id equals snake_case(name), attributes match §9.6. Restart decodes to Reboot. Every Status line of §9.6.1. The Dis column. The set_dispatches action: listing, decoding, every invalid form of §9.6.2. Cost entities: units, classes, missing until both rates are set. |
 | esphome/server (reboot) | A Restart press from a Noise client reaches the controller as Reboot naming the client IP, and pushes nothing |
 | controller (reboot, §8.8) | With an injected Rebooter, never a real one: strict order (duty-0 tick sent and logged, then save, then request); repeat presses ignored while pending; request error lifts the hold; 60 s timeout withdraws the request and lifts the hold; never after shutdown has begun; uptime guard; no Rebooter; board offline. The hold forces 0 at once and keeps a pending start delay. |
 | reboot | Request creates a 0600 file, accepts an existing one, does not follow a symlink; Cancel tolerates a missing file |
-| ctrl | Every request and reply in `ctrl-socket-transcript.txt`. CLI exit codes. `reboot` is an unknown command. Smart, Boost and dispatch requests; `status` prints the list. |
+| ctrl | Every request and reply in `ctrl-socket-transcript.txt`. CLI exit codes. `reboot` is an unknown command. Smart, Boost and dispatch requests; `status` prints the list. The cost lines of `status`. |
 
 ### 13.2 Fuzzing (`make fuzz`, run in CI for a short time)
 
@@ -1714,6 +1922,7 @@ Fuzz targets:
 - `FuzzDecodeAction`: the set_dispatches arguments (§9.6.2);
 - `FuzzStateFile`;
 - `FuzzIdentityFile`: the identity file parser (§8.6.1);
+- `FuzzBlockLogLine`: the half-hour log line parser (§8.10.4);
 - `FuzzCtrlLine`.
 
 None of them may panic, and none may allocate without bound.
@@ -1722,7 +1931,7 @@ None of them may panic, and none may allocate without bound.
 
 The tests start the daemon in-process with the mock backend on `127.0.0.1:0`. A Go test client (a flynn/noise
 initiator) runs:
-- handshake, Hello, DeviceInfo, ListEntities (all 39 and the action checked), subscribe;
+- handshake, Hello, DeviceInfo, ListEntities (all 52 and the action checked), subscribe;
 - every command, asserting the state pushes and the persisted state;
 - the plaintext probe, a wrong key, an oversize frame, a 4th session;
 - log streaming: subscribe, receive live lines; disconnect, trigger events, reconnect, receive them replayed once;
@@ -1737,10 +1946,11 @@ initiator) runs:
   `daemon --mock --mock-fresh-boot` starts unsynced with a new boot id and uptime 0, so the boot grace and
   fail-open of §8.1.1 can be exercised. Without these the mock uses the host's clock unchanged. With them:
   Smart mode following a window, falling back to the timers when it ends, and Boost.
+- a mock daemon charging across a half-hour boundary writes the block to the half-hour log (§8.10.4);
 
 `make interop` runs the same flow with the **independent** Python client in `tools/esphome_client.py`. It shares
 no code with EV-Zero. It also checks the action's listing, sends a dispatch list, an invalid one and an empty one,
-and switches Boost. It never presses a button, because it may be pointed
+and switches Boost. It sets a rate, and checks that a cost sensor is missing and an energy sensor is not before both rates are set. It never presses a button, because it may be pointed
 at a real charger. An optional extra run uses the real
 `aioesphomeapi==46.25.0`, in a venv.
 
@@ -1829,7 +2039,7 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | # | Test | Pass if |
 |---|---|---|
 | 1 | `ev-zero probe`, with nothing else using the board | Full 76-char record decoded; values plausible. Pilot duty shows 100 % at idle. |
-| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 39 entities, defaults as in §8.2, RSS within the §2.4 budget |
+| 2 | Install on a clean image, then add to HA | Discovered automatically (or added by IP), 52 entities, defaults as in §8.2, RSS within the §2.4 budget |
 | 3 | `ev-zero status` while idle for 10 min | `rs485_errors` stable, no reconnects, no SIGSYS in the journal |
 | 4 | Set mode On with the car plugged in | State 12; `charge_duty` 0x215; about 32 A; power and energy accrue. Switching Off brings the current below 1 A within 10 s. |
 | 5 | `systemctl stop ev-zero` mid-charge | Current below 1 A within 10 s; journal shows "board confirmed duty 0" |
@@ -1850,6 +2060,7 @@ The tests speed the watchdog up with a timer drop-in `90-test.conf` (`[Timer]`, 
 | 20 | Smart mode: send a list from Home Assistant, then clear it. | With the list, power starts within 20 s of a window's start and stops within 20 s of its end; with the list cleared the charger follows its timers. |
 | 21 | Boost: switch it on in Smart outside a window; then stop the car taking power, and separately unplug it. | Power within 20 s; Boost turns itself off about 5 min after the car stops taking power, and on unplug. |
 | 22 | Power cut in Smart mode with the car plugged in and Wi-Fi off. | No power for 5 min, then power; with Wi-Fi back, the list or the timers decide again. |
+| 23 | Charging cost: charge across a half-hour boundary with both rates set. | The half-hour log gains one line per block, Off-Peak or Peak Energy rises by the block's energy when it closes, and the cost is energy × rate to the precision shown. |
 
 After the tests, a **24-hour soak** in normal use: `make device-check` OK, `systemctl --failed` empty, no watchdog
 level in the journal, RSS within §2.4, `rs485_errors` stable.
@@ -1911,6 +2122,7 @@ inside the image root, never on the build host.
 | R16 | What the charger board connects to GPIO14/15 (UART0 TXD/RXD) is unverified; with `disable-bt` the firmware would enable the PL011 UART and a serial console there, transmitting boot and login output into an unknown circuit | Belts-and-braces: `enable_uart=0` whenever Bluetooth is disabled, serial `console=` tokens stripped from `cmdline.txt` (saved in `/usr/local/share/ev-zero/cmdline-serial-console`), `hciuart` drop-in, `--keep-bt` restores the stock state; `device-check.sh` reads the pin functions, `/proc/cmdline`, `cmdline.txt` and active `serial-getty@*` units; commissioning test 11; fall back to `dtparam=uart0=off` if the pins still show ALT0 |
 | R17 | Unbinding and rebinding the brcmfmac SDIO functions (level 2.5) hits a kernel or driver fault (oops, hang, chip not returning) on some kernel | Only after 9 failed checks, or after 6 when level 2 leaves wlan0 neither connected nor associated (§12.5), at most 3 per outage; strict validation of the SDIO functions (never the MMC host); descending unbind, ascending bind; `rebind-pending` marker, exit trap and `restore_pending` rebind; the guarded reboot at check 12 remains the fallback, and `--hw-watchdog` catches a kernel hang; `WATCHDOG_DRIVER_RESET=no` in a drop-in turns it off; commissioning test 16 |
 | R18 | Smart mode relies on Home Assistant and the supplier's integration to deliver the plan; an integration change, a wrong automation or a long outage leaves the charger with a stale or empty list | With no window held Smart is Timer mode (§8.9.2), so a set timer still charges the car; the documented notification reports "no plan"; the list, its count and when it last arrived are entities and `status` lines; an invalid list never replaces a good one |
+| R19 | The cost rules (band of a half-hour, the six-hour rule, rounding) are a reading of the supplier's tariff and have not been checked against bills; the board's readings differ from the meter's | It is presented everywhere as an estimate; the six-hour rule is a switch, off by default; each block's band, rate and flags are in the half-hour log, so a bill can be compared block by block |
 
 ---
 
@@ -1949,6 +2161,7 @@ inside the image root, never on the build host.
     - not compliant with the Smart Charge Points Regulations;
   - `dashboard.md`: the dashboard card and example charts;
   - `smart-mode.md`: Smart mode and Boost for the user, with the Home Assistant automations (placeholders only, no real ids);
+  - `charging-cost.md`: charging cost for the user: set-up, how a half-hour is priced, limits, the half-hour log;
   - `reference/`: the pinned ESPHome proto files with their provenance, and the test vectors with the
     generators that produce them.
 - **`tools/image-builder/README.md`:** host setup (Linux, WSL2, qemu-user-static), the validate-only `-n` run,

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/Picardas/ev-zero/internal/config"
@@ -123,6 +124,17 @@ type Core struct {
 	boostTook  bool
 	boostIdle  time.Time // start of the current no-power run; zero: none
 
+	cost            model.CostState
+	unlogged        []model.LogEntry
+	loc             *time.Location
+	cur             int64 // start of the current half-hour; 0 without a trusted clock
+	curDispatch     bool
+	saveNow         bool
+	sweepNow        bool
+	sessionCost     float64
+	sessionBlockKWh float64
+	sessionUnpriced bool
+
 	sessionKWh                float64
 	lastMeas                  time.Time
 	prevVehicle, prevCharging bool
@@ -193,8 +205,11 @@ func (c *Core) Plan(in Inputs) uint16 {
 	c.wall = time.Time{}
 	if in.ClockTrusted && !in.Wall.IsZero() {
 		c.wall = in.Wall
+		c.costPlan(in.Wall) // before pruning: a window that has just ended still marks this half-hour
 		// One-shot windows (SPEC §8.9.1). Not saved by itself.
 		c.s.Dispatches = c.s.Dispatches.Prune(in.Wall.Unix())
+	} else {
+		c.cur, c.curDispatch = 0, false
 	}
 	haveWall := !c.wall.IsZero()
 	mode := c.s.Mode
@@ -321,7 +336,8 @@ func (c *Core) logPlan(mode model.Mode, haveWall bool) {
 // Apply runs SPEC §8.1 step 5 with the result of the transaction for the duty Plan returned:
 // comms accounting (§8.4), the cap log, mains-fault halt, measurements and energy (§8.5).
 func (c *Core) Apply(now time.Time, res PollResult) Outcome {
-	var out Outcome
+	out := Outcome{Save: c.saveNow}
+	c.saveNow = false
 	if res.Addr != "" {
 		c.addr = res.Addr
 	}
@@ -373,6 +389,7 @@ func (c *Core) Apply(now time.Time, res PollResult) Outcome {
 	vehicle := eoproto.VehicleConnected(rec.ChargerState)
 	if vehicle && !c.prevVehicle {
 		c.sessionKWh = 0
+		c.sessionCost, c.sessionBlockKWh, c.sessionUnpriced = 0, 0, false
 	}
 	if charging && rec.Phases() && !c.lastMeas.IsZero() {
 		dt := now.Sub(c.lastMeas)
@@ -381,6 +398,7 @@ func (c *Core) Apply(now time.Time, res PollResult) Outcome {
 			kwh := p / 1000 * dt.Hours()
 			c.sessionKWh += kwh
 			c.s.EnergyTotalKWh += kwh
+			c.costAdd(kwh, dt)
 			c.dirty = true
 		}
 	}
@@ -465,7 +483,11 @@ func (c *Core) Snapshot(now time.Time) model.Snapshot {
 		SmartFallback:       c.fallback,
 		NextDispatchMinute:  c.nextDispatchMinute,
 		DispatchesReceived:  c.listRx,
+		Cost:                c.cost,
+		Unlogged:            len(c.unlogged),
+		PriceBand:           c.bandNow(),
 	}
+	s.SessionCost, s.SessionCostKnown = c.sessionCostNow()
 	if !c.connected {
 		return s // measurements are missing (SPEC §8.4, §9.5)
 	}
@@ -534,6 +556,7 @@ func (c *Core) Command(cmd model.Command) (changed bool, err error) {
 		l := v.List
 		c.listRx = 0
 		if !c.wall.IsZero() {
+			c.latchDispatch(v.List, c.wall.Unix())
 			l = l.Prune(c.wall.Unix())
 			c.listRx = c.wall.Unix()
 		}
@@ -555,6 +578,56 @@ func (c *Core) Command(cmd model.Command) (changed bool, err error) {
 			c.logf(logx.Info, "Boost on (ends after 12 h, on unplug, or when the car stops taking power)")
 		case !v.On && c.boost:
 			c.endBoost("switched off")
+		}
+	case model.SetRate:
+		p := v.Value
+		if math.IsNaN(p) || p < 0 || p > config.RateMax {
+			return false, fmt.Errorf("%w: rate %v", ErrInvalid, p)
+		}
+		p = model.RoundRate(p)
+		t, name := &c.s.Tariff, "off-peak"
+		if v.Peak {
+			t.PeakRate, t.PeakSet, name = p, true, "peak"
+		} else {
+			t.OffPeakRate, t.OffPeakSet = p, true
+		}
+		t.RatesSetAt = 0 // unknown unless the clock is trusted (SPEC §8.10.1)
+		if !c.wall.IsZero() {
+			t.RatesSetAt = c.wall.Unix()
+		}
+		c.logf(logx.Info, "%s rate -> %.4f %s/kWh", name, p, t.Currency)
+	case model.SetOffPeakStart:
+		if err := checkMinute(v.Minute); err != nil {
+			return false, err
+		}
+		if t := &c.s.Tariff; v.Minute != t.OffPeakStart {
+			t.OffPeakStart = v.Minute
+			c.logOffPeak()
+		}
+	case model.SetOffPeakEnd:
+		if err := checkMinute(v.Minute); err != nil {
+			return false, err
+		}
+		if t := &c.s.Tariff; v.Minute != t.OffPeakEnd {
+			t.OffPeakEnd = v.Minute
+			c.logOffPeak()
+		}
+	case model.SetCurrency:
+		if !slices.Contains(config.Currencies, v.Code) {
+			return false, fmt.Errorf("%w: currency %q", ErrInvalid, v.Code)
+		}
+		if v.Code != c.s.Tariff.Currency {
+			c.s.Tariff.Currency = v.Code
+			c.logf(logx.Warn, "currency -> %s (the cost totals are not converted)", v.Code)
+		}
+	case model.SetSixHourRule:
+		if v.On != c.s.Tariff.SixHourRule {
+			c.s.Tariff.SixHourRule = v.On
+			if v.On {
+				c.logf(logx.Info, "six-hour rule on")
+			} else {
+				c.logf(logx.Info, "six-hour rule off")
+			}
 		}
 	case model.SetTimerEnabled:
 		if err := checkIndex(v.Index); err != nil {
@@ -615,6 +688,12 @@ func (c *Core) Command(cmd model.Command) (changed bool, err error) {
 		c.dirty = true
 	}
 	return changed, nil
+}
+
+func (c *Core) logOffPeak() {
+	t := c.s.Tariff
+	c.logf(logx.Info, "off-peak window -> %02d:%02d - %02d:%02d",
+		t.OffPeakStart/60, t.OffPeakStart%60, t.OffPeakEnd/60, t.OffPeakEnd%60)
 }
 
 func onOff(b bool, on, off string) string {
