@@ -1888,7 +1888,7 @@ func seededRig(t *testing.T, stateText string, entries []model.LogEntry) *rig {
 // writeAll appends each block once: it leaves out what the log already holds, a failed append is not
 // a failed save, and a failed state write appends nothing (SPEC §8.10.4).
 func TestF2_9_WriteAllAppendsEachEntryOnce(t *testing.T) {
-	s := newSaver(filepath.Join(t.TempDir(), "state"))
+	s := newSaver(filepath.Join(t.TempDir(), "state"), 0)
 	var writeErr, appendErr error
 	var appended [][]int64
 	s.write = func(string, state.File) error { return writeErr }
@@ -1941,9 +1941,9 @@ func TestF2_10_SweepFromRunner(t *testing.T) {
 		{Start: old.Unix(), KWh: 1, OffPeak: true}, {Start: mid.Unix(), KWh: 1.5, OffPeak: true},
 		{Start: recent.Unix(), KWh: 2, OffPeak: true}})
 	var calls atomic.Int32
-	g.r.saver.sweepLog = func(p string, c, f int64) (state.SweepResult, error) {
+	g.r.saver.sweepLog = func(p string, c, cc, f int64) (state.SweepResult, error) {
 		calls.Add(1)
-		return state.SweepBlockLog(p, c, f)
+		return state.SweepBlockLog(p, c, cc, f)
 	}
 	before := g.r.Latest().Cost
 	g.host.advanceBoot(10 * time.Minute)
@@ -1955,7 +1955,7 @@ func TestF2_10_SweepFromRunner(t *testing.T) {
 		!strings.HasPrefix(lines[2], recent.Format("2006-01-02T15:04:05Z")) {
 		t.Fatalf("log after the sweep: %q", lines)
 	}
-	if !strings.Contains(g.logs.String(), "half-hour log: removed 1 entries older than 6 months, 0 dated in the future and 0 unreadable lines") {
+	if !strings.Contains(g.logs.String(), "half-hour log: removed 1 entries older than 6 months, 0 confirmed entries older than 3 months, 0 dated in the future and 0 unreadable lines") {
 		t.Errorf("no INF line:\n%s", g.logs)
 	}
 	if s := g.r.Latest(); s.Cost != before || s.LogEntries != 2 {
@@ -1977,9 +1977,9 @@ func TestF2_10_SweepFromRunner(t *testing.T) {
 	// An untrusted clock never sweeps.
 	u := seededRig(t, "version=1\nmode=Off\n", nil)
 	var ucalls atomic.Int32
-	u.r.saver.sweepLog = func(p string, c, f int64) (state.SweepResult, error) {
+	u.r.saver.sweepLog = func(p string, c, _, f int64) (state.SweepResult, error) {
 		ucalls.Add(1)
-		return state.SweepBlockLog(p, c, f)
+		return state.SweepBlockLog(p, c, 0, f)
 	}
 	u.host.unsynced.Store(true)
 	u.start()
@@ -2038,7 +2038,7 @@ func TestF2_10_SweepDoesNotDelayReboot(t *testing.T) {
 	g := newRig(t, "")
 	entered, release := make(chan struct{}), make(chan struct{})
 	var block atomic.Bool
-	g.r.saver.sweepLog = func(string, int64, int64) (state.SweepResult, error) {
+	g.r.saver.sweepLog = func(string, int64, int64, int64) (state.SweepResult, error) {
 		if block.Load() {
 			close(entered)
 			<-release
@@ -2062,7 +2062,7 @@ func TestF2_10_SweepDoesNotDelayReboot(t *testing.T) {
 	g.r.saver.waitWritten()
 	g.r.saver.waitSwept()
 	block.Store(true)
-	g.r.saver.sweep(1, 2)
+	g.r.saver.sweep(1, 0, 2)
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
@@ -2079,10 +2079,13 @@ func TestF2_10_SweepDoesNotDelayReboot(t *testing.T) {
 	g.r.saver.waitSwept()
 
 	// (b) A sweep that is still pending when the saver closes is not run.
-	s := newSaver(filepath.Join(t.TempDir(), "state"))
+	s := newSaver(filepath.Join(t.TempDir(), "state"), 0)
 	var n atomic.Int32
-	s.sweepLog = func(string, int64, int64) (state.SweepResult, error) { n.Add(1); return state.SweepResult{}, nil }
-	s.sweep(1, 2)
+	s.sweepLog = func(string, int64, int64, int64) (state.SweepResult, error) {
+		n.Add(1)
+		return state.SweepResult{}, nil
+	}
+	s.sweep(1, 0, 2)
 	closed := make(chan struct{})
 	go func() { s.close(); close(closed) }()
 	for i := 0; ; i++ {
@@ -2109,15 +2112,15 @@ func TestF2_10_SweepDoesNotDelayReboot(t *testing.T) {
 }
 
 func TestF2_9_NothingLoggedWhileSweepDue(t *testing.T) {
-	s := newSaver(filepath.Join(t.TempDir(), "state"))
-	s.sweepLog = func(string, int64, int64) (state.SweepResult, error) {
+	s := newSaver(filepath.Join(t.TempDir(), "state"), 0)
+	s.sweepLog = func(string, int64, int64, int64) (state.SweepResult, error) {
 		return state.SweepResult{LastStart: 3000, Entries: 1}, nil
 	}
 	s.lastLogged, s.logEntries = 5000, 2
 	if l, n := s.logState(); l != 5000 || n != 2 {
 		t.Fatalf("before the sweep: %d, %d", l, n)
 	}
-	s.sweep(1, 2)
+	s.sweep(1, 0, 2)
 	if l, n := s.logState(); l != 0 || n != 2 {
 		t.Fatalf("sweep due: %d, %d", l, n)
 	}

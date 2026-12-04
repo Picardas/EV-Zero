@@ -230,3 +230,29 @@ func TestBandString(t *testing.T) {
 		}
 	}
 }
+
+func TestParseHalfHour(t *testing.T) {
+	const ref = 1796254200 // 2026-12-02T23:30:00Z
+	for _, s := range []string{"2026-12-02T23:30:00Z", "2026-12-03T00:30:00+01:00", "2026-12-02T23:00:00+00:00"} {
+		if u, err := ParseHalfHour(s); err != nil || u%1800 != 0 {
+			t.Errorf("ParseHalfHour(%q) = %d, %v", s, u, err)
+		}
+	}
+	if u, err := ParseHalfHour("2026-12-02T23:30:00Z"); err != nil || u != ref {
+		t.Errorf("ParseHalfHour ref = %d, %v", u, err)
+	}
+	for _, s := range []string{
+		"2026-12-02T23:30:01Z",
+		"2026-12-02T23:15:00Z",
+		"2026-12-02T23:30:00",
+		"1970-01-01T00:00:00Z",
+		"10000-01-01T00:00:00Z",
+	} {
+		if _, err := ParseHalfHour(s); err == nil {
+			t.Errorf("ParseHalfHour(%q) accepted", s)
+		}
+	}
+	if v, err := ParseHalfHour("9999-12-31T23:30:00Z"); err != nil || v != MaxTime-1799 {
+		t.Errorf("9999-12-31T23:30:00Z = %d, %v", v, err)
+	}
+}

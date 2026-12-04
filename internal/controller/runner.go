@@ -65,6 +65,8 @@ type Options struct {
 	Location     *time.Location
 	// Wall maps the tick time to the wall clock; nil: identity. The mock clock sets it (SPEC §13.3).
 	Wall func(now time.Time) time.Time
+	// ConfirmFlushDelay overrides config.ConfirmFlushDelay (5 s); < 0 flushes immediately.
+	ConfirmFlushDelay time.Duration
 }
 
 type request struct {
@@ -133,7 +135,7 @@ func New(opt Options) (*Runner, error) {
 		subs:      map[int]chan model.Snapshot{},
 	}
 	if r.statePath != "" {
-		r.saver = newSaver(r.statePath)
+		r.saver = newSaver(r.statePath, opt.ConfirmFlushDelay)
 	}
 	if r.si == nil {
 		r.si = sysinfo.Host{}
@@ -169,7 +171,7 @@ func New(opt Options) (*Runner, error) {
 			downgraded = downgraded || strings.Contains(w, state.PowerLossWarning)
 		}
 		file = f
-		info, err := state.ScanBlockLog(r.saver.logPath)
+		entries, info, err := state.ReadBlockLog(r.saver.logPath)
 		if err != nil {
 			logx.Warnf("cannot read half-hour log %s: %v", r.saver.logPath, err)
 		}
@@ -177,7 +179,7 @@ func New(opt Options) (*Runner, error) {
 			logx.Warnf("half-hour log %s: skipped %d unreadable lines", r.saver.logPath, info.Skipped)
 		}
 		if info.Truncated {
-			logx.Warnf("half-hour log %s: larger than %d bytes; the rest was not read", r.saver.logPath, config.BlockLogMaxBytes)
+			logx.Warnf("half-hour log %s: larger than %d bytes; the rest was not read", r.saver.logPath, 2*config.BlockLogMaxBytes)
 		}
 		r.saver.lastLogged, r.saver.logEntries = info.LastStart, info.Entries
 		file.Cost.LastStart = max(file.Cost.LastStart, info.LastStart)
@@ -188,6 +190,7 @@ func New(opt Options) (*Runner, error) {
 			}
 		}
 		file.Unlogged = kept
+		r.saver.queue = computeBackfillQueue(entries, file.Cost, file.Unlogged, info.Unconfirmed)
 	}
 	bootID, ok := r.si.BootID()
 	if !ok {
@@ -313,6 +316,20 @@ func (r *Runner) handle(ctx context.Context, cmd model.Command) error {
 		return r.manualReset(ctx)
 	case model.Reboot:
 		return r.reboot(v)
+	case model.ConfirmBlocks:
+		wall, trusted := r.core.TrustedWall()
+		if !trusted {
+			logx.Warnf("backfill confirmation deferred: clock not trusted")
+			return ErrClockUntrusted
+		}
+		if len(v.Starts) == 0 || r.saver == nil {
+			return nil
+		}
+		confirmed, remaining := r.saver.confirm(v.Starts, wall.Unix(), r.now())
+		if confirmed > 0 {
+			logx.Infof("backfill: confirmed %d blocks (%d remaining)", confirmed, remaining)
+		}
+		return nil
 	}
 	changed, err := r.core.Command(cmd)
 	r.flushLogs()
@@ -426,6 +443,9 @@ func (r *Runner) tickOnce(ctx context.Context, onTick func()) (retick bool) {
 	if r.async && r.saver.takeFailed() {
 		r.core.MarkDirty() // retried with the next periodic save, and at shutdown
 	}
+	if r.async && r.saver.confirmFlushDue(now) {
+		r.saver.requestConfirmFlush()
+	}
 	if r.saver != nil {
 		last, _ := r.saver.logState()
 		r.core.MarkLogged(last)
@@ -446,6 +466,9 @@ func (r *Runner) tickOnce(ctx context.Context, onTick func()) (retick bool) {
 	// Retention sweep of the half-hour log (SPEC §8.10.4): at the first trusted tick, every 24 h, and
 	// when the core found block starts dated in the future.
 	again := r.core.TakeSweep()
+	if again && v.Trusted && r.saver != nil {
+		r.saver.dropAfter(blockStart(lt.Unix()) - blockSeconds)
+	}
 	if r.async && v.Trusted && (again || r.lastSweep.IsZero() || now.Sub(r.lastSweep) >= config.BlockLogSweepEvery) {
 		r.lastSweep = now
 		future := lt.Add(config.BlockFutureSlack).Unix()
@@ -454,7 +477,11 @@ func (r *Runner) tickOnce(ctx context.Context, onTick func()) (retick bool) {
 			// nothing later than the half-hour before it, the same limit as the core's (SPEC §8.10.2).
 			future = blockStart(lt.Unix()) - blockSeconds
 		}
-		r.saver.sweep(lt.AddDate(0, -config.BlockLogRetentionMonths, 0).Unix(), future)
+		r.saver.sweep(
+			lt.AddDate(0, -config.BlockLogRetentionMonths, 0).Unix(),
+			lt.AddDate(0, -config.BlockLogConfirmedRetentionMonths, 0).Unix(),
+			future,
+		)
 	}
 
 	res := r.transact(ctx, duty)
@@ -566,16 +593,38 @@ type saver struct {
 	lastLogged int64
 	logEntries int
 	appendLog  func(string, []model.LogEntry) error // state.AppendBlockLog; a test hook
+	// History backfill queue and coalesced confirmation writes (SPEC §8.10.6).
+	queue             []model.BackfillBlock
+	pendingConfirms   map[int64]int64
+	confirmDirtySince time.Time
+	confirmLastAt     time.Time
+	confirmFlushSeq   uint64
+	confirmAttempted  uint64
+	confirmFlushed    uint64
+	flushNow          bool
+	flushDelay        time.Duration
+	confirmLog        func(string, map[int64]int64) (state.ConfirmResult, error) // state.ConfirmBlockLog; a test hook
 	// A retention sweep is pending while sweepCutoff != 0. sweeps counts the requests and swept the
 	// last one that has run.
-	sweepCutoff, sweepFuture int64
-	sweeps, swept            uint64
-	sweepLog                 func(string, int64, int64) (state.SweepResult, error) // state.SweepBlockLog; a test hook
+	sweepCutoff, sweepCutoffConfirmed, sweepFuture int64
+	sweeps, swept                                  uint64
+	sweepLog                                       func(string, int64, int64, int64) (state.SweepResult, error) // state.SweepBlockLog; a test hook
 }
 
-func newSaver(path string) *saver {
-	s := &saver{path: path, done: make(chan struct{}), write: state.Save, appendLog: state.AppendBlockLog, sweepLog: state.SweepBlockLog,
-		logPath: filepath.Join(filepath.Dir(path), config.BlockLogFileName)}
+func newSaver(path string, flushDelay time.Duration) *saver {
+	if flushDelay == 0 {
+		flushDelay = config.ConfirmFlushDelay
+	}
+	s := &saver{
+		path:       path,
+		done:       make(chan struct{}),
+		write:      state.Save,
+		appendLog:  state.AppendBlockLog,
+		confirmLog: state.ConfirmBlockLog,
+		sweepLog:   state.SweepBlockLog,
+		flushDelay: flushDelay,
+		logPath:    filepath.Join(filepath.Dir(path), config.BlockLogFileName),
+	}
 	s.cond = sync.NewCond(&s.mu)
 	return s
 }
@@ -615,8 +664,23 @@ func (s *saver) writeAll(f state.File) error {
 		logx.Limitedf(logx.Error, "failed to append to half-hour log %s: %v", s.logPath, err)
 		return nil
 	}
+	blocks := appendBackfillBlocks(todo, f.Cost)
 	s.mu.Lock()
 	s.lastLogged, s.logEntries = todo[len(todo)-1].Start, s.logEntries+len(todo)
+	var lastQ int64
+	if len(s.queue) > 0 {
+		lastQ = s.queue[len(s.queue)-1].Entry.Start
+	}
+	for _, b := range blocks {
+		if _, confirmed := s.pendingConfirms[b.Entry.Start]; confirmed {
+			continue
+		}
+		if b.Entry.Start <= lastQ {
+			continue
+		}
+		s.queue = append(s.queue, b)
+		lastQ = b.Entry.Start
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -633,11 +697,144 @@ func (s *saver) logState() (lastLogged int64, entries int) {
 	return s.lastLogged, s.logEntries
 }
 
-// sweep asks the writer goroutine to remove from the half-hour log the entries older than cutoff
-// and those starting after future (SPEC §8.10.4). It does not wait.
-func (s *saver) sweep(cutoff, future int64) {
+func (s *saver) backfillState() (unconfirmed int, hasNext bool, next model.BackfillBlock) {
 	s.mu.Lock()
-	s.sweepCutoff, s.sweepFuture = cutoff, future
+	defer s.mu.Unlock()
+	if len(s.queue) == 0 {
+		return 0, false, model.BackfillBlock{}
+	}
+	return len(s.queue), true, s.queue[0]
+}
+
+func (s *saver) dropAfter(limit int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.queue[:0]
+	for _, b := range s.queue {
+		if b.Entry.Start <= limit {
+			kept = append(kept, b)
+		}
+	}
+	s.queue = kept
+}
+
+func (s *saver) confirm(starts []int64, wallUnix int64, monoNow time.Time) (confirmed, remaining int) {
+	if len(starts) == 0 {
+		s.mu.Lock()
+		rem := len(s.queue)
+		s.mu.Unlock()
+		return 0, rem
+	}
+	want := make(map[int64]struct{}, len(starts))
+	for _, st := range starts {
+		want[st] = struct{}{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.queue[:0]
+	for _, b := range s.queue {
+		st := b.Entry.Start
+		if _, ok := want[st]; ok {
+			if s.pendingConfirms == nil {
+				s.pendingConfirms = make(map[int64]int64)
+			}
+			if _, already := s.pendingConfirms[st]; !already {
+				ts := wallUnix
+				if ts < st {
+					ts = st
+				}
+				if ts > model.MaxTime {
+					ts = model.MaxTime
+				}
+				s.pendingConfirms[st] = ts
+			}
+			confirmed++
+			continue
+		}
+		kept = append(kept, b)
+	}
+	s.queue = kept
+	if confirmed > 0 {
+		s.confirmLastAt = monoNow
+		if s.confirmDirtySince.IsZero() {
+			s.confirmDirtySince = monoNow
+		}
+		s.confirmFlushSeq++
+		if s.flushDelay <= 0 || len(s.pendingConfirms) >= config.ConfirmFlushBatch {
+			s.flushNow = true
+			s.cond.Broadcast()
+		}
+	}
+	return confirmed, len(s.queue)
+}
+
+func (s *saver) confirmFlushDue(monoNow time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pendingConfirms) == 0 || s.flushNow {
+		return false
+	}
+	if s.confirmLastAt.IsZero() {
+		// Previous flush failed; start a fresh cooldown from monoNow before retrying.
+		s.confirmLastAt = monoNow
+		s.confirmDirtySince = monoNow
+		return s.flushDelay <= 0
+	}
+	return s.flushDelay <= 0 ||
+		monoNow.Sub(s.confirmLastAt) >= s.flushDelay ||
+		monoNow.Sub(s.confirmDirtySince) >= config.ConfirmFlushMaxWait
+}
+
+func (s *saver) requestConfirmFlush() {
+	s.mu.Lock()
+	if len(s.pendingConfirms) > 0 && !s.flushNow {
+		s.flushNow = true
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+// flushConfirmsLocked persists s.pendingConfirms to halfhour.log. Caller holds s.mu; this method
+// unlocks s.mu during disk I/O and returns with s.mu held.
+func (s *saver) flushConfirmsLocked() bool {
+	inFlight := s.pendingConfirms
+	s.pendingConfirms = nil
+	s.confirmDirtySince, s.confirmLastAt = time.Time{}, time.Time{}
+	s.flushNow = false
+	seq := s.confirmFlushSeq
+	if len(inFlight) == 0 {
+		s.confirmAttempted = max(s.confirmAttempted, seq)
+		s.confirmFlushed = max(s.confirmFlushed, seq)
+		return true
+	}
+	s.mu.Unlock()
+	_, err := s.confirmLog(s.logPath, inFlight)
+	s.mu.Lock()
+	s.confirmAttempted = max(s.confirmAttempted, seq)
+	if err != nil {
+		logx.Limitedf(logx.Error, "failed to update half-hour log confirmations %s: %v", s.logPath, err)
+		if s.pendingConfirms == nil {
+			s.pendingConfirms = inFlight
+		} else {
+			for k, v := range inFlight {
+				if _, exists := s.pendingConfirms[k]; !exists {
+					s.pendingConfirms[k] = v
+				}
+			}
+		}
+		return false
+	}
+	if len(s.pendingConfirms) == 0 {
+		s.confirmFlushed = max(s.confirmFlushed, seq)
+	}
+	return true
+}
+
+// sweep asks the writer goroutine to remove from the half-hour log entries past the 3m/6m
+// retention cutoffs and those starting after future (SPEC §8.10.4). It does not wait.
+func (s *saver) sweep(cutoff, cutoffConfirmed, future int64) {
+	s.mu.Lock()
+	s.sweepCutoff, s.sweepCutoffConfirmed, s.sweepFuture = cutoff, cutoffConfirmed, future
 	s.sweeps++
 	s.mu.Unlock()
 	s.cond.Broadcast()
@@ -647,7 +844,7 @@ func (s *saver) loop() {
 	defer close(s.done)
 	s.mu.Lock()
 	for {
-		for s.pending == nil && s.sweepCutoff == 0 && !s.closed {
+		for s.pending == nil && !s.flushNow && s.sweepCutoff == 0 && !s.closed {
 			s.cond.Wait()
 		}
 		switch {
@@ -659,36 +856,68 @@ func (s *saver) loop() {
 			s.mu.Lock()
 			s.failed = s.failed || err != nil
 			s.written = seq
-		case s.sweepCutoff != 0 && !s.closed:
-			cutoff, future, seq := s.sweepCutoff, s.sweepFuture, s.sweeps
+		case s.closed:
+			if len(s.pendingConfirms) > 0 {
+				s.flushConfirmsLocked()
+			}
+			s.flushNow = false
+			s.cond.Broadcast()
+			s.mu.Unlock()
+			return
+		case s.flushNow:
+			if len(s.pendingConfirms) > 0 {
+				s.flushConfirmsLocked()
+			} else {
+				s.flushNow = false
+			}
+		case s.sweepCutoff != 0:
+			if len(s.pendingConfirms) > 0 && (s.confirmLastAt.IsZero() || !s.flushConfirmsLocked() || s.closed) {
+				s.sweepCutoff = 0
+				s.swept = s.sweeps
+				s.cond.Broadcast()
+				continue
+			}
+			cutoff, cutoffConf, future, seq := s.sweepCutoff, s.sweepCutoffConfirmed, s.sweepFuture, s.sweeps
 			s.sweepCutoff = 0
 			s.mu.Unlock()
-			res, err := s.sweepLog(s.logPath, cutoff, future)
+			res, err := s.sweepLog(s.logPath, cutoff, cutoffConf, future)
 			switch {
 			case err != nil:
 				logx.Limitedf(logx.Warn, "half-hour log sweep failed: %v", err)
-			case res.Expired+res.Future+res.Unreadable > 0:
-				logx.Infof("half-hour log: removed %d entries older than 6 months, %d dated in the future and %d unreadable lines",
-					res.Expired, res.Future, res.Unreadable)
+			case res.Expired+res.ExpiredConfirmed+res.Future+res.Unreadable > 0:
+				logx.Infof("half-hour log: removed %d entries older than 6 months, %d confirmed entries older than 3 months, %d dated in the future and %d unreadable lines",
+					res.Expired, res.ExpiredConfirmed, res.Future, res.Unreadable)
 			}
 			s.mu.Lock()
 			if err == nil {
 				s.lastLogged, s.logEntries = res.LastStart, res.Entries
+				kept := s.queue[:0]
+				for _, b := range s.queue {
+					if b.Entry.Start >= cutoff && b.Entry.Start <= future {
+						kept = append(kept, b)
+					}
+				}
+				s.queue = kept
 			}
 			s.swept = seq
-		default:
-			s.mu.Unlock()
-			return // closed and drained
 		}
 		s.cond.Broadcast()
 	}
 }
 
-// waitWritten blocks until every file put so far has been written (or its write failed).
+// waitWritten blocks until every file put so far and any pending confirmations have been written
+// (or failed).
 func (s *saver) waitWritten() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for s.written < s.queued {
+	targetConfirm := s.confirmFlushSeq
+	if len(s.pendingConfirms) > 0 {
+		s.confirmFlushSeq++
+		targetConfirm = s.confirmFlushSeq
+		s.flushNow = true
+		s.cond.Broadcast()
+	}
+	for s.written < s.queued || s.confirmAttempted < targetConfirm {
 		s.cond.Wait()
 	}
 }
@@ -707,7 +936,8 @@ func (s *saver) takeFailed() (failed bool) {
 	return failed
 }
 
-// close writes any pending file, stops the goroutine and reports a failure since the last check.
+// close writes any pending file, flushes pending confirmations once, stops the goroutine and reports
+// a failure since the last check.
 func (s *saver) close() (failed bool) {
 	s.mu.Lock()
 	s.closed = true
@@ -740,6 +970,7 @@ func (r *Runner) snapshot(now time.Time) model.Snapshot {
 	s.ClockSyncAge, s.ClockSyncKnown = r.trust.LastSync()
 	if r.saver != nil {
 		_, s.LogEntries = r.saver.logState()
+		s.UnconfirmedBlocks, s.HasNextBackfill, s.NextBackfill = r.saver.backfillState()
 	}
 	return s
 }

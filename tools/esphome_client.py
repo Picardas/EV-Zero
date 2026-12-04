@@ -38,8 +38,8 @@ MOCK_MAC = "02:00:00:00:00:01"
 PROLOGUE = b"NoiseAPIInit\x00\x00"
 PROTOCOL = b"Noise_NNpsk0_25519_ChaChaPoly_SHA256"
 PROBE_REPLY = b"\x01\x00\x14\x01Encryption required"
-N_ENTITIES = 52
-N_STATEFUL = 50  # every entity but the two buttons
+N_ENTITIES = 54
+N_STATEFUL = 52  # every entity but the two buttons
 # This client never presses a button: it may be pointed at a real charger, and 0x1060 reboots it.
 
 # Message IDs from the ESPHome 2025.7.5 api.proto (looked up independently of EV-Zero).
@@ -52,17 +52,18 @@ SWITCH_CMD, NUMBER_CMD, SELECT_CMD, BUTTON_CMD, TIME_CMD = 33, 51, 54, 62, 105
 LIST_TYPES = {12: "binary_sensor", 16: "sensor", 17: "switch", 18: "text_sensor", 49: "number",
               52: "select", 61: "button", 103: "time"}
 STATE_TYPES = {21, 25, 26, 27, 50, 53, 104}
-WANT_PLATFORMS = {"select": 2, "switch": 5, "time": 6, "number": 3, "button": 2, "text_sensor": 8,
-                  "sensor": 20, "binary_sensor": 6}
+WANT_PLATFORMS = {"select": 2, "switch": 5, "time": 6, "number": 3, "button": 2, "text_sensor": 9,
+                  "sensor": 21, "binary_sensor": 6}
 KEY_CHARGE_MODE, KEY_TIMER2_ENABLED, KEY_TIMER2_START = 0x1001, 0x1020, 0x1021
-KEY_SET_DISPATCHES = 0x5001
+KEY_SET_DISPATCHES, KEY_CONFIRM_BLOCKS = 0x5001, 0x5002
 KEY_BOOST = 0x1070
 KEY_PEAK_RATE = 0x1080
 KEY_NEXT_DISPATCH_START, KEY_DISPATCH_WINDOWS = 0x2010, 0x2012
+KEY_UNCONFIRMED_BLOCKS, KEY_NEXT_BACKFILL_BLOCK = 0x2027, 0x2028
 # Field number of disabled_by_default in each ListEntities*Response.
 DIS_FIELD = {12: 7, 16: 12, 17: 7, 18: 6, 49: 9, 52: 7, 61: 6, 103: 6}
 WANT_DISABLED = {0x2010, 0x2011, 0x2012, 0x2013, 0x1080, 0x1081, 0x1082, 0x1083, 0x1084, 0x1085, 0x2026,
-                0x2020, 0x2021, 0x2022, 0x2023, 0x2024, 0x2025}
+                0x2020, 0x2021, 0x2022, 0x2023, 0x2024, 0x2025, 0x2027, 0x2028}
 
 
 class Failure(Exception):
@@ -347,7 +348,7 @@ def api_flow(host, port, psk, mock, commands):
 
         c.send(LIST_REQ)
         ents, counts = {}, {}
-        services = 0
+        services = {}
         disabled = set()
         while True:
             t, m = c.recv()
@@ -355,11 +356,7 @@ def api_flow(host, port, psk, mock, commands):
                 break
             if t == LIST_SERVICE:
                 args = [decode(a) for a in m.get(3, [])]
-                check(g_str(m, 1) == "set_dispatches" and g_fixed32(m, 2) == KEY_SET_DISPATCHES,
-                      "unexpected action %r" % m)
-                check([(g_str(a, 1), g_int(a, 2)) for a in args] == [("starts", 7), ("ends", 7)],
-                      "action arguments %r" % args)
-                services += 1
+                services[g_fixed32(m, 2)] = (g_str(m, 1), [(g_str(a, 1), g_int(a, 2)) for a in args])
                 continue
             check(t in LIST_TYPES, "unexpected message %d in ListEntities" % t)
             key, oid, nm = g_fixed32(m, 2), g_str(m, 1), g_str(m, 3)
@@ -372,7 +369,11 @@ def api_flow(host, port, psk, mock, commands):
             counts[LIST_TYPES[t]] = counts.get(LIST_TYPES[t], 0) + 1
         check(len(ents) == N_ENTITIES, "ListEntities returned %d entities, want %d" % (len(ents), N_ENTITIES))
         check(counts == WANT_PLATFORMS, "platform counts %r" % counts)
-        check(services == 1, "listed %d actions, want 1" % services)
+        want_services = {
+            KEY_SET_DISPATCHES: ("set_dispatches", [("starts", 7), ("ends", 7)]),
+            KEY_CONFIRM_BLOCKS: ("confirm_blocks", [("starts", 7)]),
+        }
+        check(services == want_services, "listed actions %r, want %r" % (services, want_services))
         check(disabled == WANT_DISABLED, "disabled by default: %r" % sorted(disabled))
         log("ListEntities OK (%d entities)" % len(ents))
 
@@ -388,6 +389,8 @@ def api_flow(host, port, psk, mock, commands):
         if mock:  # a fresh mock has no rates: cost is "unknown", energy is a number (SPEC §8.10.5)
             check(g_int(states[0x2022][1], 3) == 1, "Off-Peak Cost not missing before the rates are set")
             check(g_int(states[0x2020][1], 3) == 0, "Off-Peak Energy missing")
+            check(g_float(states[KEY_UNCONFIRMED_BLOCKS][1], 2) == 0.0, "Unconfirmed Blocks not 0")
+            check(g_int(states[KEY_NEXT_BACKFILL_BLOCK][1], 3) == 1, "Next Backfill Block not missing when empty")
         log("SubscribeStates OK (%d states, mode %s)" % (len(states), g_str(states[KEY_CHARGE_MODE][1], 2)))
 
         if commands:
@@ -454,7 +457,13 @@ def command_flow(c):
     check(g_int(wait_state(c, KEY_BOOST, 26), 2) == 0, "Boost still on after the mode change")
     c.send(SWITCH_CMD, f_fixed32(1, KEY_BOOST) + f_varint(2, 1))
     check(g_int(wait_state(c, KEY_BOOST, 26), 2) == 0, "Boost accepted in Off")
-    log("commands OK (select, rejected select, time, switch, Smart mode, set_dispatches, Boost)")
+    # Exercise confirm_blocks (valid empty-op and rejected malformed payload; session stays intact).
+    for starts in (["2030-01-01T00:00:00Z"], ["not-a-half-hour"]):
+        arg = b"".join(f_bytes(9, s) for s in starts)
+        c.send(EXECUTE_SERVICE, f_fixed32(1, KEY_CONFIRM_BLOCKS) + f_bytes(2, arg))
+    c.send(PING_REQ)
+    c.expect(PING_RESP)
+    log("commands OK (select, rejected select, time, switch, Smart mode, set_dispatches, confirm_blocks, Boost)")
 
 
 def plaintext_probe(host, port):

@@ -47,6 +47,7 @@ cost_off_peak:      -
 cost_peak:          -
 session_cost:       -
 halfhour_log:       0 entries, 0 waiting
+backfill_pending:   0
 
 >>> 'timer\n'
 OK mode=Timer
@@ -132,6 +133,7 @@ cost_off_peak:      -
 cost_peak:          -
 session_cost:       -
 halfhour_log:       0 entries, 0 waiting
+backfill_pending:   0
 
 >>> 'on\n'
 OK mode=On
@@ -226,3 +228,4 @@ cost_off_peak:      -
 cost_peak:          -
 session_cost:       -
 halfhour_log:       0 entries, 0 waiting
+backfill_pending:   0

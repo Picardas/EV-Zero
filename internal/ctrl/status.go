@@ -168,6 +168,11 @@ func Status(s model.Snapshot, version string, apiSessions int) string {
 	line("cost_peak", "%s", money(cs.PeakCost, t.Priced()))
 	line("session_cost", "%s", money(s.SessionCost, s.SessionCostKnown))
 	line("halfhour_log", "%d entries, %d waiting", s.LogEntries, s.Unlogged)
+	if s.HasNextBackfill {
+		line("backfill_pending", "%d (oldest %s)", s.UnconfirmedBlocks, model.FormatTime(s.NextBackfill.Entry.Start))
+	} else {
+		line("backfill_pending", "0")
+	}
 	return b.String()
 }
 

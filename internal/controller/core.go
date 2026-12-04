@@ -167,6 +167,11 @@ func (c *Core) Settings() model.Settings { return c.s }
 // Addr returns the cached board address, or "" if discovery is needed.
 func (c *Core) Addr() string { return c.addr }
 
+// TrustedWall returns the current trusted wall-clock time if known.
+func (c *Core) TrustedWall() (time.Time, bool) {
+	return c.wall, c.clockTrusted && !c.wall.IsZero()
+}
+
 // ClearAddr forgets the board address so the next tick re-discovers.
 func (c *Core) ClearAddr() { c.addr = "" }
 

@@ -95,6 +95,18 @@ func (f *fakeController) Do(ctx context.Context, cmd model.Command) error {
 		st.Tariff.Currency = c.Code
 	case model.SetSixHourRule:
 		st.Tariff.SixHourRule = c.On
+	case model.ConfirmBlocks:
+		if !f.snap.ClockTrusted {
+			f.mu.Unlock()
+			return errors.New("clock is not trusted")
+		}
+		for _, u := range c.Starts {
+			if f.snap.HasNextBackfill && f.snap.NextBackfill.Entry.Start == u {
+				f.snap.UnconfirmedBlocks = max(0, f.snap.UnconfirmedBlocks-1)
+				f.snap.HasNextBackfill = false
+				f.snap.NextBackfill = model.BackfillBlock{}
+			}
+		}
 	case model.ResetBridge:
 		f.mu.Unlock()
 		return errors.New("bridge reset debounced")
@@ -403,7 +415,7 @@ func (c *client) subscribe() map[uint32]proto.Message {
 	c.t.Helper()
 	c.send(&apipb.SubscribeStatesRequest{})
 	got := map[uint32]proto.Message{}
-	for len(got) < 50 {
+	for len(got) < 52 {
 		m := c.must(2 * time.Second)
 		got[stateKey(c.t, m)] = m
 	}

@@ -37,6 +37,7 @@ Usage:
   ev-zero delay on|off                                 [--sock PATH]
   ev-zero boost on|off                                 [--sock PATH]
   ev-zero dispatch clear | START/END [START/END ...]   [--sock PATH]   (RFC 3339 times, SPEC §10)
+  ev-zero confirm START [START ...]                    [--sock PATH]   (RFC 3339 half-hours, SPEC §10)
   ev-zero mock <scenario>                              [--sock PATH]   (daemon run with --mock)
   ev-zero probe        [--mock] [--count N] [-v] [--spi DEV] [--gpio CHIP] [--pin N]
   ev-zero stop-charge  [--spi DEV] [--gpio CHIP] [--pin N]
@@ -50,7 +51,7 @@ Defaults: --port 6053, --key /etc/ev-zero/noise.key ($CREDENTIALS_DIRECTORY/nois
 // clientCommands are relayed verbatim to the control socket (SPEC §10).
 var clientCommands = map[string]bool{
 	"status": true, "off": true, "on": true, "timer": true, "reset": true,
-	"t1": true, "t2": true, "delay": true, "mock": true, "smart": true, "boost": true, "dispatch": true,
+	"t1": true, "t2": true, "delay": true, "mock": true, "smart": true, "boost": true, "dispatch": true, "confirm": true,
 }
 
 func main() {

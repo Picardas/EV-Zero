@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -96,7 +97,7 @@ func TestHelloDeviceInfoListEntities(t *testing.T) {
 			break
 		}
 		if sv, ok := m.(*apipb.ListEntitiesServicesResponse); ok {
-			if !proto.Equal(sv, entities.Actions()[0]) {
+			if actions >= len(entities.Actions()) || !proto.Equal(sv, entities.Actions()[actions]) {
 				t.Fatalf("bad action entry %v", sv)
 			}
 			actions++
@@ -111,11 +112,11 @@ func TestHelloDeviceInfoListEntities(t *testing.T) {
 		}
 		keys[key] = true
 	}
-	if len(keys) != 52 {
-		t.Fatalf("listed %d entities, want 52", len(keys))
+	if len(keys) != 54 {
+		t.Fatalf("listed %d entities, want 54", len(keys))
 	}
-	if actions != 1 {
-		t.Fatalf("listed %d actions, want 1", actions)
+	if actions != 2 {
+		t.Fatalf("listed %d actions, want 2", actions)
 	}
 
 	c.send(&apipb.PingRequest{})
@@ -153,8 +154,8 @@ func TestSubscribeAndCommands(t *testing.T) {
 	other := e.connectHello()
 	states := c.subscribe()
 	other.subscribe()
-	if len(states) != 50 {
-		t.Fatalf("%d states, want 50", len(states))
+	if len(states) != 52 {
+		t.Fatalf("%d states, want 52", len(states))
 	}
 	if m := states[entities.KeyChargeMode].(*apipb.SelectStateResponse); m.State != "Off" || m.MissingState {
 		t.Fatalf("charge mode %v", m)
@@ -233,7 +234,7 @@ func TestSubscribeAndCommands(t *testing.T) {
 		t.Fatalf("restart: %v", cmds)
 	}
 	// Subscribing again re-sends everything.
-	if got := c.subscribe(); len(got) != 50 {
+	if got := c.subscribe(); len(got) != 52 {
 		t.Fatal("re-subscribe")
 	}
 }
@@ -698,8 +699,8 @@ func TestF1_9_SetDispatchesRejected(t *testing.T) {
 	c.silent(100 * time.Millisecond)
 	c.send(&apipb.PingRequest{})
 	c.expect(&apipb.PingResponse{})
-	c.send(execute(0x5002, nil, nil))
-	e.logs.waitLog(t, "ev-zero[DBG]: ignoring ESPHome action with unknown key 0x5002\n")
+	c.send(execute(0x5099, nil, nil))
+	e.logs.waitLog(t, "ev-zero[DBG]: ignoring ESPHome action with unknown key 0x5099\n")
 	c.silent(100 * time.Millisecond)
 	if n := len(e.ctl.commands()); n != 0 {
 		t.Fatalf("%d commands reached the controller", n)
@@ -828,4 +829,61 @@ func TestF2_1_CurrencyChangeClosesSession(t *testing.T) {
 	if u := listedUnit(t, fresh, entities.KeyPeakRate); u != "EUR/kWh" {
 		t.Fatalf("unit after the change %q", u)
 	}
+}
+
+func TestF3_2_ConfirmBlocksAction(t *testing.T) {
+	e := start(t, nil)
+	startTs := time.Date(2026, 12, 2, 23, 30, 0, 0, time.UTC).Unix()
+	e.ctl.update(func(s *model.Snapshot) {
+		s.UnconfirmedBlocks = 1
+		s.HasNextBackfill = true
+		s.NextBackfill = model.BackfillBlock{
+			Entry:      model.LogEntry{Start: startTs, KWh: 1.5, OffPeak: true, Priced: true, Rate: 0.07, Cost: 0.105},
+			OffPeakKWh: 1.5, OffPeakCost: 0.105,
+		}
+	})
+	c := e.connectHello()
+	states := c.subscribe()
+	if m := states[entities.KeyUnconfirmedBlocks].(*apipb.SensorStateResponse); m.State != 1 || m.MissingState {
+		t.Fatalf("initial UnconfirmedBlocks = %v", m)
+	}
+	if m := states[entities.KeyNextBackfillBlock].(*apipb.TextSensorStateResponse); m.MissingState || !strings.HasPrefix(m.State, "v1 2026-12-02T23:30:00Z ") {
+		t.Fatalf("initial NextBackfillBlock = %v", m)
+	}
+
+	// Valid confirm_blocks action drains the block and pushes updated states.
+	e.clock.add(config.SensorMinInterval)
+	c.send(&apipb.ExecuteServiceRequest{
+		Key:  entities.KeyConfirmBlocks,
+		Args: []*apipb.ExecuteServiceArgument{{StringArray: []string{"2026-12-02T23:30:00Z"}}},
+	})
+	waitFor(t, "ConfirmBlocks command", func() bool { return len(e.ctl.commands()) == 1 })
+	cmd, ok := e.ctl.commands()[0].(model.ConfirmBlocks)
+	if !ok || !slices.Equal(cmd.Starts, []int64{startTs}) {
+		t.Fatalf("cmd = %#v", e.ctl.commands()[0])
+	}
+	if m := stateFor(t, c, entities.KeyUnconfirmedBlocks).(*apipb.SensorStateResponse); m.State != 0 || m.MissingState {
+		t.Fatalf("updated UnconfirmedBlocks = %v", m)
+	}
+	if m := stateFor(t, c, entities.KeyNextBackfillBlock).(*apipb.TextSensorStateResponse); !m.MissingState {
+		t.Fatalf("updated NextBackfillBlock = %v, want missing", m)
+	}
+
+	// Malformed payload logs specific backfill rejection without touching controller.
+	c.send(&apipb.ExecuteServiceRequest{
+		Key:  entities.KeyConfirmBlocks,
+		Args: []*apipb.ExecuteServiceArgument{{StringArray: []string{"2026-12-02T23:15:00Z"}}},
+	})
+	e.logs.waitLog(t, "ev-zero[WRN]: backfill confirmation rejected: block 1: not a half-hour\n")
+	if len(e.ctl.commands()) != 1 {
+		t.Fatalf("malformed confirm reached controller: %v", e.ctl.commands())
+	}
+
+	// Controller error (e.g. untrusted clock) logs Info cleanly without disconnecting client.
+	e.ctl.update(func(s *model.Snapshot) { s.ClockTrusted = false })
+	c.send(&apipb.ExecuteServiceRequest{
+		Key:  entities.KeyConfirmBlocks,
+		Args: []*apipb.ExecuteServiceArgument{{StringArray: []string{"2026-12-03T00:00:00Z"}}},
+	})
+	e.logs.waitLog(t, "ev-zero[INF]: Home Assistant command rejected: clock is not trusted\n")
 }

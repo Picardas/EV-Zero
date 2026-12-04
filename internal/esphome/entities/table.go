@@ -52,6 +52,8 @@ const (
 	KeyPeakCost               = 0x2023
 	KeySessionCost            = 0x2024
 	KeyPriceBand              = 0x2025
+	KeyUnconfirmedBlocks      = 0x2027
+	KeyNextBackfillBlock      = 0x2028
 	KeyCableConnected         = 0x3001
 	KeyVehicleConnected       = 0x3002
 	KeyChargingActive         = 0x3003
@@ -68,6 +70,38 @@ const (
 	KeyHardwareMaxCurrent     = 0x4008
 	KeyStartDelayRemaining    = 0x4009
 )
+
+// FormatBackfillPayload renders one unconfirmed block together with the cumulative lifetime
+// totals immediately after that block closed as a v1 text payload (SPEC §8.10.6).
+func FormatBackfillPayload(b model.BackfillBlock, currency string) string {
+	if currency == "" {
+		currency = config.CurrencyDefault
+	}
+	e := b.Entry
+	band := "peak"
+	if e.OffPeak {
+		band = "off-peak"
+	}
+	rate, cost := "-", "-"
+	if e.Priced {
+		rate, cost = fmt.Sprintf("%.4f", e.Rate), fmt.Sprintf("%.4f", e.Cost)
+	}
+	flags := ""
+	for _, f := range []struct {
+		on bool
+		c  byte
+	}{{e.Standard, 's'}, {e.Dispatch, 'd'}, {e.OverCap, 'c'}, {e.Untimed, 'u'}} {
+		if f.on {
+			flags += string(f.c)
+		}
+	}
+	if flags == "" {
+		flags = "-"
+	}
+	return fmt.Sprintf("v1 %s %.6f %s %s %s %s %.6f %.6f %.4f %.4f %s",
+		model.FormatTime(e.Start), e.KWh, band, rate, cost, flags,
+		b.OffPeakKWh, b.PeakKWh, b.OffPeakCost, b.PeakCost, currency)
+}
 
 var missing = State{Missing: true}
 
@@ -339,5 +373,17 @@ var table = []Entity{
 				return missing
 			}
 			return text(s.PriceBand.String())
+		}},
+	// History backfill (SPEC §8.10.6).
+	{Key: KeyUnconfirmedBlocks, Platform: Sensor, Name: "Unconfirmed Blocks", ObjectID: "unconfirmed_blocks",
+		Icon: "mdi:database-clock-outline", StateClass: SCMeasurement, Decimals: 0, Category: CatDiag, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State { return num(float64(s.UnconfirmedBlocks)) }},
+	{Key: KeyNextBackfillBlock, Platform: TextSensor, Name: "Next Backfill Block", ObjectID: "next_backfill_block",
+		Icon: "mdi:database-export-outline", Category: CatDiag, DisabledByDefault: true,
+		get: func(s *model.Snapshot) State {
+			if !s.ClockTrusted || !s.HasNextBackfill {
+				return missing
+			}
+			return text(FormatBackfillPayload(s.NextBackfill, s.Settings.Tariff.Currency))
 		}},
 }

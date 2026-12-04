@@ -15,6 +15,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/Picardas/ev-zero/internal/config"
 	"github.com/Picardas/ev-zero/internal/esphome/apipb"
 	"github.com/Picardas/ev-zero/internal/model"
 )
@@ -86,8 +87,8 @@ var stateClassNames = map[apipb.SensorStateClass]string{
 // TestTableMatchesSpec checks every attribute against SPEC §9.6 (SPEC §13.1).
 func TestTableMatchesSpec(t *testing.T) {
 	rows := specTable(t)
-	if len(rows) != 52 || len(All()) != 52 {
-		t.Fatalf("spec rows %d, table %d; want 52", len(rows), len(All()))
+	if len(rows) != 54 || len(All()) != 54 {
+		t.Fatalf("spec rows %d, table %d; want 54", len(rows), len(All()))
 	}
 	seen := map[uint32]bool{}
 	for i, r := range rows {
@@ -285,7 +286,7 @@ func TestStates(t *testing.T) {
 // TestMissing checks the SPEC §9.5 missing-state rules.
 func TestMissing(t *testing.T) {
 	unset := []uint32{KeyNextDispatchStart, KeyNextDispatchEnd, KeyDispatchesLastReceived, KeyPeakRate, KeyOffPeakRate, KeyRatesLastSet,
-		KeyOffPeakCost, KeyPeakCost, KeySessionCost, KeyPriceBand}
+		KeyOffPeakCost, KeyPeakCost, KeySessionCost, KeyPriceBand, KeyNextBackfillBlock}
 	disconnected := []uint32{KeyChargerState, KeyChargingCurrent, KeyMainsVoltage, KeyChargingPower, KeyMainsFrequency,
 		KeyCableConnected, KeyVehicleConnected, KeyChargingActive, KeyMainsFault, KeyFirmwareVersion,
 		KeyPilotCurrentLimit, KeyHardwareMaxCurrent, KeyWatchdogTimeout, KeyWatchdogCurrent}
@@ -454,7 +455,8 @@ func TestF1_17_NewEntities(t *testing.T) {
 		// The cost settings (step 7.4) are disabled by default as well.
 		KeyPeakRate: true, KeyOffPeakRate: true, KeyOffPeakStart: true, KeyOffPeakEnd: true, KeyCurrency: true,
 		KeySixHourRule: true, KeyRatesLastSet: true, KeyOffPeakEnergy: true, KeyPeakEnergy: true,
-		KeyOffPeakCost: true, KeyPeakCost: true, KeySessionCost: true, KeyPriceBand: true}
+		KeyOffPeakCost: true, KeyPeakCost: true, KeySessionCost: true, KeyPriceBand: true,
+		KeyUnconfirmedBlocks: true, KeyNextBackfillBlock: true}
 	seen := map[uint32]bool{}
 	for i := range All() {
 		e := &All()[i]
@@ -544,5 +546,79 @@ func TestF2_8_CostUnknownUntilRates(t *testing.T) {
 				t.Errorf("peak=%v off=%v 0x%X energy missing", c.peak, c.off, k)
 			}
 		}
+	}
+}
+
+func TestF3_BackfillEntities(t *testing.T) {
+	b := model.BackfillBlock{
+		Entry: model.LogEntry{
+			Start:    time.Date(2026, 12, 2, 23, 30, 0, 0, time.UTC).Unix(),
+			KWh:      3.5,
+			OffPeak:  true,
+			Priced:   true,
+			Rate:     0.07,
+			Cost:     0.245,
+			Standard: true,
+		},
+		OffPeakKWh:  12.5,
+		PeakKWh:     3.25,
+		OffPeakCost: 0.875,
+		PeakCost:    0.975,
+	}
+	s := connected()
+	s.Settings.Tariff.Currency = ""
+	s.UnconfirmedBlocks = 2
+	s.HasNextBackfill = true
+	s.NextBackfill = b
+
+	if got := ByKey(KeyUnconfirmedBlocks).State(&s); got != num(2) {
+		t.Errorf("unconfirmed blocks = %+v", got)
+	}
+	gotPayload := ByKey(KeyNextBackfillBlock).State(&s)
+	wantPayload := "v1 2026-12-02T23:30:00Z 3.500000 off-peak 0.0700 0.2450 s 12.500000 3.250000 0.8750 0.9750 " + config.CurrencyDefault
+	if gotPayload != text(wantPayload) {
+		t.Errorf("payload = %+v, want %q", gotPayload, wantPayload)
+	}
+	// Missing when clock untrusted or queue empty, while count remains non-missing.
+	s.ClockTrusted = false
+	if !ByKey(KeyNextBackfillBlock).State(&s).Missing {
+		t.Error("NextBackfillBlock must be missing when clock untrusted")
+	}
+	if ByKey(KeyUnconfirmedBlocks).State(&s) != num(2) {
+		t.Error("UnconfirmedBlocks missing when clock untrusted")
+	}
+	s.ClockTrusted = true
+	s.HasNextBackfill = false
+	s.UnconfirmedBlocks = 0
+	if !ByKey(KeyNextBackfillBlock).State(&s).Missing || ByKey(KeyUnconfirmedBlocks).State(&s) != num(0) {
+		t.Error("empty backfill state wrong")
+	}
+
+	// Unpriced entry with all flags formats "-" for rate and cost.
+	unpriced := model.BackfillBlock{
+		Entry: model.LogEntry{
+			Start:    time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC).Unix(),
+			KWh:      999999.999999,
+			OffPeak:  false,
+			Standard: true, Dispatch: true, OverCap: true, Untimed: true,
+		},
+		OffPeakKWh:  999999999.123456,
+		PeakKWh:     999999999.123456,
+		OffPeakCost: 999999999.1234,
+		PeakCost:    999999999.1234,
+	}
+	maxPayload := FormatBackfillPayload(model.BackfillBlock{
+		Entry: model.LogEntry{
+			Start: unpriced.Entry.Start, KWh: 1e6, OffPeak: true,
+			Priced: true, Rate: 10, Cost: 1e7,
+			Standard: true, Dispatch: true, OverCap: true, Untimed: true,
+		},
+		OffPeakKWh: 1e9, PeakKWh: 1e9, OffPeakCost: 1e9, PeakCost: 1e9,
+	}, "EUR")
+	if len(maxPayload) != 146 || len(maxPayload) > 255 {
+		t.Errorf("maxPayload len = %d (%q)", len(maxPayload), maxPayload)
+	}
+	if got := FormatBackfillPayload(unpriced, "EUR"); !strings.Contains(got, " peak - - sdcu ") || !strings.HasSuffix(got, " EUR") {
+		t.Errorf("unpriced payload = %q", got)
 	}
 }

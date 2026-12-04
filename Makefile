@@ -44,6 +44,7 @@ fuzz:
 
 interop: host
 	python3 -I tools/esphome_client.py --self-test build/host/ev-zero
+	python3 -I tools/test_ev_zero_backfill.py --binary build/host/ev-zero
 
 proto:
 	bash scripts/gen-proto.sh
