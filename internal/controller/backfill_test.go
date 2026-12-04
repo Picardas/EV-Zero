@@ -124,7 +124,7 @@ func TestF3_1_BackfillQueueCumulativeTotals(t *testing.T) {
 func TestF3_2_ConfirmAdvancesQueueAndPersists(t *testing.T) {
 	b1 := model.LogEntry{Start: t0.Unix(), KWh: 1.2, OffPeak: true, Priced: true, Rate: 0.07, Cost: 0.084}
 	b2 := model.LogEntry{Start: t0.Add(30 * time.Minute).Unix(), KWh: 0.8, OffPeak: false, Priced: true, Rate: 0.30, Cost: 0.24}
-	stateText := fmt.Sprintf("version=1\nmode=Off\ncost_off_peak_kwh=1.2\ncost_peak_kwh=0.8\ncost_off_peak_cost=0.084\ncost_peak_cost=0.24\ncost_last_block=%d\n", b2.Start)
+	stateText := fmt.Sprintf("version=1\nmode=Off\ncost_off_peak_kwh=1.2\ncost_peak_kwh=0.8\ncost_off_peak=0.084\ncost_peak=0.24\ncost_last_block=%d\n", b2.Start)
 	g := seededRig(t, stateText, []model.LogEntry{b1, b2})
 	g.clock.Advance(2 * time.Hour)
 	g.start()
@@ -133,7 +133,8 @@ func TestF3_2_ConfirmAdvancesQueueAndPersists(t *testing.T) {
 	g.nudge()
 
 	s := g.r.Latest()
-	if s.UnconfirmedBlocks != 2 || !s.HasNextBackfill || s.NextBackfill.Entry.Start != b1.Start {
+	if s.UnconfirmedBlocks != 2 || !s.HasNextBackfill || s.NextBackfill.Entry.Start != b1.Start ||
+		math.Abs(s.NextBackfill.OffPeakCost-0.084) > 1e-4 || math.Abs(s.NextBackfill.PeakCost-0) > 1e-4 {
 		t.Fatalf("initial backfill snapshot: %+v", s)
 	}
 
