@@ -1532,7 +1532,19 @@ func (g *rig) chargeFor(d time.Duration) {
 	g.board.set(func(b *fakeBoard) { b.state, b.p1 = 12, 312 })
 	for end := g.clock.Now().Add(d); g.clock.Now().Before(end); {
 		g.clock.Advance(20 * time.Second)
-		g.nudge()
+		g.step()
+	}
+}
+
+// step is one tick, then a wait for the writer goroutine. On the charger a tick is 2 s, so a save
+// has reached the disk long before the next half-hour ends. A test moves the fake clock half an hour
+// in microseconds: without the wait, a slow disk lets the next block's save replace one that is
+// still queued, and two blocks then reach the log in one append instead of two.
+func (g *rig) step() {
+	g.t.Helper()
+	g.nudge()
+	if g.r.saver != nil {
+		g.r.saver.waitWritten()
 	}
 }
 
@@ -1645,7 +1657,7 @@ func (g *rig) idleFor(d time.Duration) {
 	g.board.set(func(b *fakeBoard) { b.state, b.p1 = 6, 0 })
 	for end := g.clock.Now().Add(d); g.clock.Now().Before(end); {
 		g.clock.Advance(20 * time.Second)
-		g.nudge()
+		g.step()
 	}
 }
 
