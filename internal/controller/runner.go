@@ -7,6 +7,7 @@ import (
 	crand "crypto/rand"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"runtime"
 	"strings"
@@ -172,6 +173,7 @@ func New(opt Options) (*Runner, error) {
 	r.trust = NewClockTrust(bootID, file.Clock)
 	now := r.now()
 	r.core = NewCore(file.Settings, now, rng)
+	r.core.RestoreCost(file.Cost, nil)
 	if downgraded {
 		r.core.MarkDirty()
 	}
@@ -467,13 +469,15 @@ func (r *Runner) transact(ctx context.Context, duty uint16) PollResult {
 // saver goroutine, so a slow SD card (seconds per fsync) never delays a tick or a command reply
 // (SPEC §8.6); a failed write marks the state dirty again at the next tick.
 func (r *Runner) save(now time.Time) {
+	r.core.MarkLogged(math.MaxInt64) // no half-hour log yet
 	rec := r.trust.Record()
 	r.trust.MarkPersisted(rec) // even if the write fails: a stale record only shortens trust
 	if r.statePath == "" {
 		r.core.MarkSaved(now)
 		return
 	}
-	f := state.File{Settings: r.core.Settings(), Clock: rec}
+	cs, _ := r.core.Cost()
+	f := state.File{Settings: r.core.Settings(), Clock: rec, Cost: cs}
 	if r.async {
 		r.saver.put(f)
 		r.core.MarkSaved(now)

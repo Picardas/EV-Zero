@@ -124,6 +124,17 @@ type Core struct {
 	boostTook  bool
 	boostIdle  time.Time // start of the current no-power run; zero: none
 
+	cost            model.CostState
+	unlogged        []model.LogEntry
+	loc             *time.Location
+	cur             int64 // start of the current half-hour; 0 without a trusted clock
+	curDispatch     bool
+	saveNow         bool
+	sweepNow        bool
+	sessionCost     float64
+	sessionBlockKWh float64
+	sessionUnpriced bool
+
 	sessionKWh                float64
 	lastMeas                  time.Time
 	prevVehicle, prevCharging bool
@@ -194,8 +205,11 @@ func (c *Core) Plan(in Inputs) uint16 {
 	c.wall = time.Time{}
 	if in.ClockTrusted && !in.Wall.IsZero() {
 		c.wall = in.Wall
+		c.costPlan(in.Wall) // before pruning: a window that has just ended still marks this half-hour
 		// One-shot windows (SPEC §8.9.1). Not saved by itself.
 		c.s.Dispatches = c.s.Dispatches.Prune(in.Wall.Unix())
+	} else {
+		c.cur, c.curDispatch = 0, false
 	}
 	haveWall := !c.wall.IsZero()
 	mode := c.s.Mode
@@ -322,7 +336,8 @@ func (c *Core) logPlan(mode model.Mode, haveWall bool) {
 // Apply runs SPEC §8.1 step 5 with the result of the transaction for the duty Plan returned:
 // comms accounting (§8.4), the cap log, mains-fault halt, measurements and energy (§8.5).
 func (c *Core) Apply(now time.Time, res PollResult) Outcome {
-	var out Outcome
+	out := Outcome{Save: c.saveNow}
+	c.saveNow = false
 	if res.Addr != "" {
 		c.addr = res.Addr
 	}
@@ -374,6 +389,7 @@ func (c *Core) Apply(now time.Time, res PollResult) Outcome {
 	vehicle := eoproto.VehicleConnected(rec.ChargerState)
 	if vehicle && !c.prevVehicle {
 		c.sessionKWh = 0
+		c.sessionCost, c.sessionBlockKWh, c.sessionUnpriced = 0, 0, false
 	}
 	if charging && rec.Phases() && !c.lastMeas.IsZero() {
 		dt := now.Sub(c.lastMeas)
@@ -382,6 +398,7 @@ func (c *Core) Apply(now time.Time, res PollResult) Outcome {
 			kwh := p / 1000 * dt.Hours()
 			c.sessionKWh += kwh
 			c.s.EnergyTotalKWh += kwh
+			c.costAdd(kwh, dt)
 			c.dirty = true
 		}
 	}
@@ -466,7 +483,11 @@ func (c *Core) Snapshot(now time.Time) model.Snapshot {
 		SmartFallback:       c.fallback,
 		NextDispatchMinute:  c.nextDispatchMinute,
 		DispatchesReceived:  c.listRx,
+		Cost:                c.cost,
+		Unlogged:            len(c.unlogged),
+		PriceBand:           c.bandNow(),
 	}
+	s.SessionCost, s.SessionCostKnown = c.sessionCostNow()
 	if !c.connected {
 		return s // measurements are missing (SPEC §8.4, §9.5)
 	}
@@ -535,6 +556,7 @@ func (c *Core) Command(cmd model.Command) (changed bool, err error) {
 		l := v.List
 		c.listRx = 0
 		if !c.wall.IsZero() {
+			c.latchDispatch(v.List, c.wall.Unix())
 			l = l.Prune(c.wall.Unix())
 			c.listRx = c.wall.Unix()
 		}

@@ -1523,3 +1523,86 @@ func TestF2_1_TariffSurvivesRestart(t *testing.T) {
 		t.Fatalf("after restart: %+v, want %+v", got, want)
 	}
 }
+
+// chargeFor sets the fake board to charging at 0x215 (as charging does) and then advances the fake
+// clock 20 s and ticks, for d.
+func (g *rig) chargeFor(d time.Duration) {
+	g.t.Helper()
+	g.board.set(func(b *fakeBoard) { b.state, b.p1 = 12, 312 })
+	for end := g.clock.Now().Add(d); g.clock.Now().Before(end); {
+		g.clock.Advance(20 * time.Second)
+		g.nudge()
+	}
+}
+
+// restartRig stops g and returns a new started rig on the same state file, with the fake clock
+// moved on by gap and the system up for 10 min, in mode On.
+func restartRig(t *testing.T, g *rig, gap time.Duration) *rig {
+	t.Helper()
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	g2 := newRig(t, "", func(o *Options) { o.StatePath = g.path })
+	g2.path = g.path
+	g2.clock.Advance(g.clock.Now().Sub(t0) + gap)
+	g2.host.advanceBoot(10 * time.Minute)
+	g2.start()
+	g2.nudge()
+	return g2
+}
+
+func TestF2_9_OpenBlockSurvivesRestart(t *testing.T) {
+	g := newRig(t, "")
+	g.charging()
+	g.chargeFor(10 * time.Minute)
+	before := g.r.Latest().Cost.Open
+	if before.Start != t0.Unix() || before.KWh <= 0 {
+		t.Fatalf("open block before the stop: %+v", before)
+	}
+	g2 := restartRig(t, g, 10*time.Second)
+	got := g2.r.Latest().Cost.Open
+	if got.Start != before.Start || math.Abs(got.KWh-before.KWh) > 1e-6 {
+		t.Fatalf("after restart: %+v, want %+v", got, before)
+	}
+	g2.do(model.SetMode{Mode: model.ModeOn})
+	g2.chargeFor(25 * time.Minute) // past the end of the block
+	cs := g2.r.Latest().Cost
+	if cs.LastStart != before.Start {
+		t.Fatalf("LastStart %d, want %d", cs.LastStart, before.Start)
+	}
+	if cs.OffPeakKWh+cs.PeakKWh < before.KWh {
+		t.Errorf("totals %+v lost the open block of %v kWh", cs, before.KWh)
+	}
+	rise := g2.r.Latest().Settings.EnergyTotalKWh
+	if math.Abs(cs.OffPeakKWh+cs.PeakKWh+cs.Open.KWh+cs.UntimedKWh-rise) > 1e-6 {
+		t.Errorf("sum %+v, total %v", cs, rise)
+	}
+}
+
+func TestF2_10_SavedStateAgrees(t *testing.T) {
+	g := newRig(t, "")
+	g.charging()
+	g.chargeFor(70 * time.Minute)
+	for i := 0; i < 2; i++ {
+		g = restartRig(t, g, 40*time.Second)
+		g.do(model.SetMode{Mode: model.ModeOn})
+		g.chargeFor(70 * time.Minute)
+	}
+	if err := g.stop(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(g.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, warns := state.Parse(raw)
+	for _, w := range warns {
+		if !strings.Contains(w, state.PowerLossWarning) { // mode On is saved while charging
+			t.Fatalf("warning %q", w)
+		}
+	}
+	sum := f.Cost.OffPeakKWh + f.Cost.PeakKWh + f.Cost.Open.KWh + f.Cost.UntimedKWh
+	if f.Settings.EnergyTotalKWh <= 0 || math.Abs(sum-f.Settings.EnergyTotalKWh) > 1e-5 {
+		t.Errorf("parts %v, total %v\n%s", sum, f.Settings.EnergyTotalKWh, raw)
+	}
+}

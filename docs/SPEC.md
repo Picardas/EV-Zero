@@ -204,7 +204,7 @@ ev-zero/
     logx/                 levelled stderr logger plus ring buffer (SubscribeLogs)
     model/                shared types: modes, settings, commands, Snapshot
     eoproto/              PURE: MCU frames, reply validation, record parse, conversions, state names
-    controller/           core.go is PURE (modes, timers, Smart mode, Boost, hold-off, safety, energy); runner.go is the goroutine
+    controller/           core.go and cost.go are PURE (modes, timers, Smart mode, Boost, hold-off, safety, energy, half-hour blocks and cost); runner.go is the goroutine
     state/                state file and identity file (§8.6, §8.6.1) load/save
     backend/              Backend interface
     backend/hw/           spidev, GPIO chardev v2, SC16IS7xx
@@ -233,7 +233,7 @@ ev-zero/
 
 ### 3.3 Code rules
 
-- `eoproto` and `controller/core.go` do **no I/O**. Time and inputs are passed in. They are table-tested.
+- `eoproto`, `controller/core.go` and `controller/cost.go` do **no I/O**. Time and inputs are passed in. They are table-tested.
 - Formatting is `gofmt`. `go vet` and `staticcheck` must be clean. Errors are wrapped with `%w`. Library code
   never panics; `main` alone decides exit codes.
 - **Comments** follow the Go doc-comment conventions (go.dev/doc/comment):
@@ -502,7 +502,7 @@ A tick runs every **2000 ms**, and immediately after any accepted command. Each 
    - `clock_synced` (raw): `unix.Adjtimex` with modes 0 reports synced iff `ret != TIME_ERROR` and `STA_UNSYNC`
      is clear. It feeds clock trust (§8.1.1), which gives `clock_trusted` and `fail_open`.
    - local minute-of-day from `time.Now().In(time.Local)` (`/etc/localtime` or `$TZ`).
-   - the wall-clock time of the tick, used only while the clock is trusted: for dispatch windows (§8.9).
+   - the wall-clock time of the tick, used only while the clock is trusted: for dispatch windows (§8.9) and half-hour blocks (§8.10).
    - every 10 s: CPU temperature (`/sys/class/thermal/thermal_zone0/temp` ÷ 1000) and Wi-Fi RSSI (the
      `wlan0` level in `/proc/net/wireless`). Unreadable values become missing.
 2. **Desired state:**
@@ -524,6 +524,8 @@ A tick runs every **2000 ms**, and immediately after any accepted command. Each 
 4. **Duty:** `duty = applied ? target_duty : 0`. Then poll (§8.3).
 5. Update measurements and energy (§8.5), and publish a Snapshot.
 6. `sd_notify WATCHDOG=1` on every tick, even when the poll failed. It proves the loop is alive.
+
+Charging cost (§8.10) is not an input to these steps: the six-hour rule and the price band never change `desired` or `applied`.
 
 #### 8.1.1 Clock trust (D11)
 
@@ -673,8 +675,10 @@ start on round times do not all switch on at the same moment.
 - **Power** = V × I.
 - **Energy:** if `charging_active && 0 < dt ≤ 30 s && power > 0`, add `power/1000 × dt_h` to both the session
   and the total counters.
+- **Half-hour blocks:** every amount added to the total is also booked to a half-hour block or held as untimed energy
+  (§8.10.2).
 - **Session energy** resets on the rising edge of `vehicle_connected`.
-- **Persistence of the total:** every 15 min while it has changed, on the falling edge of `charging_active`, and
+- **Persistence of the total:** every 15 min while it has changed, on the falling edge of `charging_active`, when a half-hour block closes (§8.10.4), and
   on shutdown.
 
 ### 8.6 State file
@@ -702,6 +706,19 @@ off_peak_start=<0..1439>       (written only if not 1410, the default)
 off_peak_end=<0..1439>         (written only if not 330, the default)
 currency=<code>                (written only if not GBP, the default)
 six_hour_rule=1                (written only if on; 0 is also read)
+cost_off_peak_kwh=%.6f         (0..1e9; each of the five cost_* keys below is written
+cost_peak_kwh=%.6f              only if greater than 0)
+cost_off_peak=%.4f
+cost_peak=%.4f
+cost_untimed_kwh=%.6f
+cost_last_block=<unix>         (written only if not 0)
+cap_day=<yyyymmdd>             (written only if not 0)
+cap_seconds=%.0f               (0..172800; written only with cap_day)
+block_start=<unix>             (the open block; the five block_* keys are written together,
+block_kwh=%.6f                  only while a block is open; block_start must be a multiple
+block_charge_s=%.0f             of 1800, block_charge_s and block_cap_s 0..172800)
+block_cap_s=%.0f
+block_flags=<flags>            (d, u, du or -)
 clock_sync_boot_id=<uuid>      (optional, §8.1.1; lower-case UUID as in /proc/sys/kernel/random/boot_id)
 clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole seconds, floored)
 ```
@@ -719,6 +736,9 @@ clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole s
   is what an earlier EV-Zero writes. An invalid value of any of these keys keeps the default and logs the
   usual warning. `Format(Parse(x))` is a fixed point, so each rate is rounded to 4 decimals when it is read
   and `-0` becomes `0`.
+- **Cost state.** The `cost_*`, `cap_*` and `block_*` keys hold the totals, the six-hour counter and the open block
+  (§8.10). `cap_day` and `cap_seconds` are used only together, and the five `block_*` keys only as a complete group.
+  Each number is rounded, when read, to the precision it is written with.
 
 - Unknown keys are ignored.
 - An invalid value keeps the default and logs a warning.
@@ -863,7 +883,7 @@ Home Assistant passes on (§9.6.2). The charger never fetches them itself.
 - **Saved only on change.** The state file (§8.6) is written when a received list, after pruning, differs
   from the held one. Pruning alone does not write: the file may hold ended windows, which are dropped
   again after a restart. While the clock is not trusted nothing is pruned and the list is not used.
-- The list decides charging **only in Smart mode**.
+- The list decides charging **only in Smart mode**. It also marks half-hour blocks for the price band, in every mode (§8.10.3).
 - **Dispatches Last Received** is the time a valid list last arrived, changed or not. It is not saved.
 
 #### 8.9.2 Desired state
@@ -922,6 +942,68 @@ the local day, default 23:30–05:30, with the timer rules of §8.2), the **curr
   clock is not trusted. The charger makes no judgement about how old the rates are.
 - Changing the currency relabels the totals; it does not convert or reset them. Because units are sent
   when the entities are listed, the API sessions are closed so that Home Assistant lists them again.
+
+#### 8.10.2 Half-hour blocks
+
+- Energy (§8.5) is also recorded in **half-hour blocks**. A block is a UTC half-hour, identified by its
+  start; in a zone whose offset is a multiple of 30 minutes that is :00 and :30 local time.
+- A block is **opened** when energy first accrues in its half-hour, so a block without charging does not
+  exist. It is **closed** at the first tick at or after its end, also after a restart.
+- Blocks are opened only while the clock is trusted (§8.1.1), and only with a start later than the last
+  closed block's. If the clock steps back, energy keeps going into the open block.
+- **Untimed energy.** Energy that accrues while no block can be opened (the clock is not trusted, or it
+  has stepped back so that the current half-hour is not later than the last closed block) is held as
+  untimed. At the first tick on which a block can be opened it is added to that block, which is flagged
+  and priced at peak, with a WRN log.
+- **A block start in the future.** If the last closed block, the open block or a block waiting for the
+  log (§8.10.4) starts more than a day ahead of a trusted clock, the clock was wrong when it was recorded.
+  One WRN is logged, the open block's energy becomes untimed, and blocks are opened again from the current
+  half-hour. Blocks waiting for the log that start at or after the current half-hour are dropped from the
+  waiting list, and the log is swept at once with the same limit (§8.10.4), so that the log restarts from
+  the same point. The totals keep the energy of those blocks.
+- **Totals** (off-peak and peak energy, off-peak and peak cost) are sums over closed blocks and are never
+  reset. In every saved state, off-peak energy + peak energy + the open block + untimed energy equals the
+  rise in the total energy since cost recording began, to the precision of the file.
+
+#### 8.10.3 Band and price
+
+When a block closes, with the settings held at that moment:
+
+1. **Standard:** any of the block's 30 minutes is inside the standard off-peak window (local time).
+2. **Dispatch:** on some tick in that half-hour, or when a list was accepted in it, a held dispatch window
+   had `start ≤ now` and `end >` the half-hour's start. The mark is kept even if the window is dropped
+   before the block closes, and is set whether or not energy has accrued yet. Every mode.
+3. **Over the cap:** the six-hour rule is on, 1 or 2 holds, and the counter (below) was at least 6 h less
+   60 s when the block opened.
+4. The block is **off-peak** if 1 or 2 holds, it is not over the cap, and it holds no untimed energy.
+   Otherwise it is **peak**.
+5. If both rates are set, cost = energy × the band's rate, rounded to 4 decimals. Otherwise the block has
+   no cost, now or later.
+
+**Six-hour counter.** The counting day runs from 12:00 to 12:00 local time. When a block closes and 1 or
+2 holds, the seconds of ticks in which energy accrued in it, at most 1800, are added to the counter. When
+a block opens in a new counting day the counter restarts at 0. Charging in peak half-hours is not
+counted. Two consequences: timer charging inside the standard window counts, but that window alone (six
+hours by default) can never exceed the cap; and the block in which six hours is reached stays off-peak,
+so the cap can take effect one block late when the first half-hour was not charged throughout.
+
+**The six-hour rule prices energy only.** Neither the rule, its counter nor the price band is an input
+to charge control (§8.1). The rule never stops, shortens or delays charging: a timer window longer than
+six hours (§8.2), a dispatch list and Boost (§8.9) supply power to their end whether the rule is on or
+off. Only the band, and so the cost, of the later half-hours changes.
+
+**Price Band** is the band a block of the current half-hour would get now; unknown while the clock is not
+trusted.
+
+#### 8.10.5 Reporting
+
+- **Off-Peak Energy, Peak Energy:** the totals over closed blocks. They trail Total Energy by the open
+  block and catch up when it closes.
+- **Off-Peak Cost, Peak Cost:** the totals over closed, priced blocks. Missing until both rates are set.
+- **Session Cost:** for the energy since Session Energy last reset: closed blocks at their rate plus the
+  open block's part at the current band's rate (the peak rate if the band is unknown). Missing until both
+  rates are set, and for the rest of a session in which a block closed without a cost. Not saved.
+- Recording does not depend on Home Assistant or the network.
 
 ---
 
@@ -1731,8 +1813,8 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 | Package | Must cover |
 |---|---|
 | eoproto | Checksums. Every frame in `mcu-frames.json`, including the discover reply. Lowercase-hex rejection, garbage resync, records of length below 66, 66 and 76, non-hex fields, unknown states, amps↔duty for 0..40 A. |
-| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. Smart mode (§8.9): window truth table, fallback equal to Timer tick for tick, no delay on dispatch starts, hold-off, untrusted clock, one-shot windows, list saved only on change, list ignored outside Smart. Boost: each end condition, refusal in Off and On, not saved. |
-| state | Round-trip. Loading `state-file-example.txt`. Invalid fields, truncation, CRLF. Clock record: absent, valid, partial, invalid, floored to seconds, not written without a valid record. Tariff keys. |
+| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. Smart mode (§8.9): window truth table, fallback equal to Timer tick for tick, no delay on dispatch starts, hold-off, untrusted clock, one-shot windows, list saved only on change, list ignored outside Smart. Boost: each end condition, refusal in Off and On, not saved. Charging cost (§8.10): split at the half-hour, 46 and 50 block days, the band table, the dispatch mark, the six-hour rule (with uneven ticks), the same result in every mode, no rates, untimed energy, clock steps, a block start in the future, the sum of §8.10.2 on every tick, Session Cost, and the six-hour rule leaving the duty unchanged tick for tick. |
+| state | Round-trip. Loading `state-file-example.txt`. Invalid fields, truncation, CRLF. Clock record: absent, valid, partial, invalid, floored to seconds, not written without a valid record. Tariff keys. Cost keys: round trip, rounding when read, invalid and partial groups. |
 | state (identity, §8.6.1) | Format and parse round-trip; CRLF, blank lines and unknown keys ignored; another `version` read with a warning; invalid, multicast and all-zero `wlan_mac` dropped with a warning; atomic 0600 save; a missing file is silent. |
 | sysinfo (MAC) | wlan0's permanent address from `ETHTOOL_GPERMADDR`, else sysfs with `addr_assign_type` 0; a current, randomised address is not reported as permanent; missing interfaces. |
 | cmd/ev-zero (MAC, §9.7) | Resolution order permanent → saved → current → eth0 → none; only a permanent address is saved; a changed permanent address logs the WRN and is saved; with no MAC, port 6053 accepts and closes connections until one is found, then serves; the address in use never changes mid-run; `--mock` leaves the identity file alone. |
