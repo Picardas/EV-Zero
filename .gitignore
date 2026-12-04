@@ -8,6 +8,8 @@ noise.key
 **/state.tmp.*
 /identity
 **/identity.tmp.*
+/halfhour.log
+**/halfhour.log.tmp.*
 
 # Build output and toolchains
 /build/

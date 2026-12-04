@@ -381,4 +381,4 @@ the saved options, the NetworkManager drop-in, and the `brcmfmac` modprobe drop-
 and `cmdline.txt` are left in place, and the installer lists them (including any serial `console=` tokens EV-Zero
 previously removed from `cmdline.txt`, noting to add them back at the start of the single line if you re-enable
 the serial console): with `disable-bt` still there, removing `enable_uart=0` would put the UART back on
-GPIO14/15. `--purge` also removes the key, the state file and the identity file.
+GPIO14/15. `--purge` also removes the key, the state file, the identity file and the half-hour log.

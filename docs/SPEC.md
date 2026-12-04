@@ -205,7 +205,7 @@ ev-zero/
     model/                shared types: modes, settings, commands, Snapshot
     eoproto/              PURE: MCU frames, reply validation, record parse, conversions, state names
     controller/           core.go and cost.go are PURE (modes, timers, Smart mode, Boost, hold-off, safety, energy, half-hour blocks and cost); runner.go is the goroutine
-    state/                state file and identity file (§8.6, §8.6.1) load/save
+    state/                state file, identity file and half-hour log (§8.6, §8.6.1, §8.10.4) load/save
     backend/              Backend interface
     backend/hw/           spidev, GPIO chardev v2, SC16IS7xx
     backend/mock/         simulated board with scenarios, and a simulated clock (§13.3)
@@ -298,6 +298,7 @@ Exit codes:
 | `/etc/ev-zero/noise.key` | root:root 0600, directory 0700 | Base64 32-byte PSK plus newline. Delivered via `LoadCredential`. |
 | `/var/lib/ev-zero/state` | ev-zero 0600 (StateDirectory 0700) | State file (§8.6) |
 | `/var/lib/ev-zero/identity` | ev-zero 0600 (StateDirectory 0700) | wlan0's permanent MAC (§8.6.1). Written only by the daemon on the charger, never in a built image. |
+| `/var/lib/ev-zero/halfhour.log` | ev-zero 0600 (StateDirectory 0700) | Half-hour log of charging (§8.10.4). Kept by an uninstall, removed with --purge. |
 | `/run/ev-zero/ctrl.sock` | ev-zero, socket 0660 in directory 0750 | Control socket |
 | `/run/ev-zero/reboot-request` | ev-zero 0600, empty | Reboot request, removed by `ev-zero-reboot.service` (§8.8) |
 | `/etc/systemd/system/ev-zero-reboot.{path,service}` | root 0644 | Reboot helper units (§8.8, §12.2) |
@@ -719,6 +720,8 @@ block_kwh=%.6f                  only while a block is open; block_start must be 
 block_charge_s=%.0f             of 1800, block_charge_s and block_cap_s 0..172800)
 block_cap_s=%.0f
 block_flags=<flags>            (d, u, du or -)
+unlogged=<log line>            (one line per closed block not yet in the half-hour log, at most 8,
+                                oldest first; the line format of §8.10.4)
 clock_sync_boot_id=<uuid>      (optional, §8.1.1; lower-case UUID as in /proc/sys/kernel/random/boot_id)
 clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole seconds, floored)
 ```
@@ -753,7 +756,7 @@ clock_sync_boottime_s=<uint>   (optional; CLOCK_BOOTTIME of that sync in whole s
   back although the change was applied. Writes happen one at a time, in order; a state still waiting to be
   written is replaced by a newer one. A failed write marks the state dirty again, so it is retried with the
   next periodic save and at shutdown. A reboot from HA (§8.8) and shutdown (§8.7) wait for the writes to
-  finish.
+  finish. The same goroutine appends to the half-hour log and runs its retention sweep (§8.10.4).
 
 #### 8.6.1 Identity file
 
@@ -994,6 +997,60 @@ off. Only the band, and so the cost, of the later half-hours changes.
 
 **Price Band** is the band a block of the current half-hour would get now; unknown while the clock is not
 trusted.
+
+#### 8.10.4 Half-hour log and persistence
+
+The log is `halfhour.log` in the directory of the state file, mode 0600, owner as the state file. It is text, one line per closed block, fields separated by one space:
+
+```
+# ev-zero half-hour log v1: start kwh band rate cost flags confirmed
+2026-12-02T23:30:00Z 3.712345 off-peak 0.0700 0.2599 s -
+2026-12-03T00:00:00Z 3.700000 off-peak 0.0700 0.2590 sd -
+2026-12-03T14:00:00Z 1.200000 peak 0.3000 0.3600 - -
+2026-12-03T14:30:00Z 0.500000 peak - - - -
+```
+
+| Field | Format | Meaning |
+|---|---|---|
+| start | `2006-01-02T15:04:05Z`, a multiple of 30 minutes | Block start, UTC. The entry's identity. Strictly increasing down the file. |
+| kwh | `%.6f`, 0..1e6 | Energy in the block |
+| band | `off-peak` or `peak` | |
+| rate | `%.4f` (0..10), or `-` | Rate applied, per kWh; `-` if the block closed before both rates were set |
+| cost | `%.4f` (0..1e7), or `-` | kwh × rate rounded to 4 decimals; `-` exactly when rate is `-` |
+| flags | letters from `s`, `d`, `c`, `u` in that order, or `-` | `s` in the standard window, `d` touched by a dispatch window, `c` over the six-hour cap, `u` holds untimed energy |
+| confirmed | `-` | Reserved for FEAT 3 |
+
+Reading rules: lines starting with `#` and blank lines are ignored. A line needs at least 7 fields; further
+fields are ignored. A line longer than 128 bytes, one that does not parse, or one whose start is not later
+than the previous entry's is skipped and counted. Reading stops at 4 MiB. The longest valid line is 73
+bytes.
+
+- **Order on a block close.** The closed block joins a list of at most 8 "unlogged" blocks and the state
+  is saved at once: the totals, the counter, the open block and the unlogged blocks go into the state
+  file in one atomic write. Then the writer goroutine (§8.6) appends the unlogged blocks whose start is
+  later than the log's last entry, in one `write` followed by `fsync`. Blocks that reached the log are
+  left out of the next state save.
+- **After a power cut** the state file is whole (§8.6). An unlogged block in it is appended after the next
+  start unless the log already has it. At most the energy since the last save is lost: 15 minutes (§8.5).
+- **If the append fails** (full card, wrong permissions) an ERR is logged, rate-limited, and the blocks
+  stay in the unlogged list. They are tried again with the next save that happens for another reason; a
+  failed append does not by itself cause a save.
+- A log that does not end in a newline gets one before the next append, so a torn line cannot swallow a
+  good one.
+- **Retention.** At the first tick with a trusted clock after start, then every 24 h, and when a block
+  start in the future was found (§8.10.2), entries whose start is more than **6 calendar months** before
+  now (the same date and time six months back: 181 to 184 days) are removed: the kept lines are copied
+  unchanged to
+  a temp file, which is fsynced and renamed over the log. Unreadable lines, repeated starts and entries
+  dated more than a day in the future are dropped at that point; in the sweep that follows a block start
+  in the future (§8.10.2), every entry that starts at or after the current half-hour is dropped. If
+  nothing is to be removed, nothing is written. The totals are not changed. The sweep reads the whole
+  log, also what the last append wrote past 4 MiB, so a full log shrinks again without losing an entry;
+  a file of more than 8 MiB is not the daemon's and is left alone, with a warning. The sweep runs on the writer
+  goroutine: a state save or a reboot (§8.8) requested during it waits for it, at most one rewrite of the
+  log (4 MiB). While a sweep is waiting or running, no block is taken as written to the log; that is
+  decided again when it has run. A sweep still waiting when the daemon stops is not run.
+- Writes to the SD card while charging: one append and one extra state save per half-hour.
 
 #### 8.10.5 Reporting
 
@@ -1537,7 +1594,7 @@ covers:
   `cmdline.txt` stay as they are, and the summary lists them (including any serial `console=` tokens EV-Zero
   previously removed from `cmdline.txt`, with instructions to add them back at the start of the single line if
   re-enabling the serial console): removing `enable_uart=0` while `disable-bt` remains would put the UART back on
-  GPIO14/15. The key, the state file and the identity file are kept unless `--purge` is also given.
+  GPIO14/15. The key, the state file, the identity file and the half-hour log are kept unless `--purge` is also given.
 
 **Pre-flight checks.** The installer refuses to continue, with a clear message, if:
 - the machine is not `armv6l`/`armv7l` running systemd;
@@ -1813,8 +1870,9 @@ Tests read their vectors directly from `docs/reference/test-vectors/`.
 | Package | Must cover |
 |---|---|
 | eoproto | Checksums. Every frame in `mcu-frames.json`, including the discover reply. Lowercase-hex rejection, garbage resync, records of length below 66, 66 and 76, non-hex fields, unknown states, amps↔duty for 0..40 A. |
-| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. Smart mode (§8.9): window truth table, fallback equal to Timer tick for tick, no delay on dispatch starts, hold-off, untrusted clock, one-shot windows, list saved only on change, list ignored outside Smart. Boost: each end condition, refusal in Off and On, not saved. Charging cost (§8.10): split at the half-hour, 46 and 50 block days, the band table, the dispatch mark, the six-hour rule (with uneven ticks), the same result in every mode, no rates, untimed energy, clock steps, a block start in the future, the sum of §8.10.2 on every tick, Session Cost, and the six-hour rule leaving the duty unchanged tick for tick. |
+| controller | Timer truth tables: normal, crossing midnight, start == end, disabled. Clock trust (§8.1.1): window boundary (7 d − 1 ns / 7 d), boot grace boundary, boot_id mismatch and future record ignored, restart within the window keeps trust, no boottime (raw adjtimex, never fail-open, one WRN), no boot_id, untrusted Timer charges after the grace without a delay, losing trust cancels a pending delay, trust regained outside a window stops after the hold-off and inside one keeps charging, Off never charges, On unchanged, persistence throttling, one log line per transition. Timer hold-off and start-up hold-off. Immediate overrides. On→Off at load. target_duty selection. Echo check and cap. 2-tick loss and 5-failure reset cadence. Energy integration and the dt cap. Session reset edge. Shutdown duty 0. Background saves: a stuck write delays no command, only the newest pending state is written, a failed write is retried at shutdown. Randomised start delay with an injected RNG: applies only to trusted timer starts; not to On or fail-open starts; not to stops; cancelled by window end or mode change; switch off mid-delay starts on the next tick; bounds 0–600 s. Smart mode (§8.9): window truth table, fallback equal to Timer tick for tick, no delay on dispatch starts, hold-off, untrusted clock, one-shot windows, list saved only on change, list ignored outside Smart. Boost: each end condition, refusal in Off and On, not saved. Charging cost (§8.10): split at the half-hour, 46 and 50 block days, the band table, the dispatch mark, the six-hour rule (with uneven ticks), the same result in every mode, no rates, untimed energy, clock steps, a block start in the future, the sum of §8.10.2 on every tick, Session Cost, and the six-hour rule leaving the duty unchanged tick for tick. Half-hour log: one append per block, none when idle; state first, then the log; a failed append causes no save; an entry missed by a power cut is written once after the restart; the sweep, which does not delay a reboot's state write beyond one rewrite and is not run at shutdown; a block start in the future clears the waiting list and the log from the same half-hour. |
 | state | Round-trip. Loading `state-file-example.txt`. Invalid fields, truncation, CRLF. Clock record: absent, valid, partial, invalid, floored to seconds, not written without a valid record. Tariff keys. Cost keys: round trip, rounding when read, invalid and partial groups. |
+| state (half-hour log, §8.10.4) | Line format round trip and every invalid form; scan of missing, torn, long and out-of-order lines; append creating the file, after a torn line, at the size limit; retention at the 6-month boundary with kept lines unchanged and no write when nothing is due; future-dated and repeated lines removed. |
 | state (identity, §8.6.1) | Format and parse round-trip; CRLF, blank lines and unknown keys ignored; another `version` read with a warning; invalid, multicast and all-zero `wlan_mac` dropped with a warning; atomic 0600 save; a missing file is silent. |
 | sysinfo (MAC) | wlan0's permanent address from `ETHTOOL_GPERMADDR`, else sysfs with `addr_assign_type` 0; a current, randomised address is not reported as permanent; missing interfaces. |
 | cmd/ev-zero (MAC, §9.7) | Resolution order permanent → saved → current → eth0 → none; only a permanent address is saved; a changed permanent address logs the WRN and is saved; with no MAC, port 6053 accepts and closes connections until one is found, then serves; the address in use never changes mid-run; `--mock` leaves the identity file alone. |
@@ -1835,6 +1893,7 @@ Fuzz targets:
 - `FuzzDecodeAction`: the set_dispatches arguments (§9.6.2);
 - `FuzzStateFile`;
 - `FuzzIdentityFile`: the identity file parser (§8.6.1);
+- `FuzzBlockLogLine`: the half-hour log line parser (§8.10.4);
 - `FuzzCtrlLine`.
 
 None of them may panic, and none may allocate without bound.
@@ -1858,6 +1917,7 @@ initiator) runs:
   `daemon --mock --mock-fresh-boot` starts unsynced with a new boot id and uptime 0, so the boot grace and
   fail-open of §8.1.1 can be exercised. Without these the mock uses the host's clock unchanged. With them:
   Smart mode following a window, falling back to the timers when it ends, and Boost.
+- a mock daemon charging across a half-hour boundary writes the block to the half-hour log (§8.10.4);
 
 `make interop` runs the same flow with the **independent** Python client in `tools/esphome_client.py`. It shares
 no code with EV-Zero. It also checks the action's listing, sends a dispatch list, an invalid one and an empty one,

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -96,6 +97,9 @@ type Runner struct {
 	// rebootAt is when the request was made, zero when none is pending.
 	rebootArmed bool
 	rebootAt    time.Time
+	// saveAtStart: entries from the last run still have to reach the half-hour log (SPEC §8.10.4).
+	saveAtStart bool
+	lastSweep   time.Time // the last retention sweep request (SPEC §8.10.4)
 	cpu, rssi   float64
 	cpuOK       bool
 	rssiOK      bool
@@ -165,6 +169,25 @@ func New(opt Options) (*Runner, error) {
 			downgraded = downgraded || strings.Contains(w, state.PowerLossWarning)
 		}
 		file = f
+		info, err := state.ScanBlockLog(r.saver.logPath)
+		if err != nil {
+			logx.Warnf("cannot read half-hour log %s: %v", r.saver.logPath, err)
+		}
+		if info.Skipped > 0 {
+			logx.Warnf("half-hour log %s: skipped %d unreadable lines", r.saver.logPath, info.Skipped)
+		}
+		if info.Truncated {
+			logx.Warnf("half-hour log %s: larger than %d bytes; the rest was not read", r.saver.logPath, config.BlockLogMaxBytes)
+		}
+		r.saver.lastLogged, r.saver.logEntries = info.LastStart, info.Entries
+		file.Cost.LastStart = max(file.Cost.LastStart, info.LastStart)
+		kept := file.Unlogged[:0]
+		for _, e := range file.Unlogged {
+			if e.Start > info.LastStart {
+				kept = append(kept, e)
+			}
+		}
+		file.Unlogged = kept
 	}
 	bootID, ok := r.si.BootID()
 	if !ok {
@@ -173,7 +196,8 @@ func New(opt Options) (*Runner, error) {
 	r.trust = NewClockTrust(bootID, file.Clock)
 	now := r.now()
 	r.core = NewCore(file.Settings, now, rng)
-	r.core.RestoreCost(file.Cost, nil)
+	r.core.RestoreCost(file.Cost, file.Unlogged)
+	r.saveAtStart = len(file.Unlogged) > 0
 	if downgraded {
 		r.core.MarkDirty()
 	}
@@ -402,6 +426,10 @@ func (r *Runner) tickOnce(ctx context.Context, onTick func()) (retick bool) {
 	if r.async && r.saver.takeFailed() {
 		r.core.MarkDirty() // retried with the next periodic save, and at shutdown
 	}
+	if r.saver != nil {
+		last, _ := r.saver.logState()
+		r.core.MarkLogged(last)
+	}
 	if r.lastSys.IsZero() || now.Sub(r.lastSys) >= config.SysInfoRefresh {
 		r.lastSys = now
 		r.cpu, r.cpuOK = r.si.CPUTemp()
@@ -414,6 +442,20 @@ func (r *Runner) tickOnce(ctx context.Context, onTick func()) (retick bool) {
 	v := r.trust.Observe(lt, synced, bt, btOK)
 	duty := r.core.Plan(Inputs{Now: now, Minute: lt.Hour()*60 + lt.Minute(), Wall: lt, ClockTrusted: v.Trusted, FailOpen: v.FailOpen})
 	r.flushLogs()
+
+	// Retention sweep of the half-hour log (SPEC §8.10.4): at the first trusted tick, every 24 h, and
+	// when the core found block starts dated in the future.
+	again := r.core.TakeSweep()
+	if r.async && v.Trusted && (again || r.lastSweep.IsZero() || now.Sub(r.lastSweep) >= config.BlockLogSweepEvery) {
+		r.lastSweep = now
+		future := lt.Add(config.BlockFutureSlack).Unix()
+		if again {
+			// The core has just restarted recording from the current half-hour: the log keeps
+			// nothing later than the half-hour before it, the same limit as the core's (SPEC §8.10.2).
+			future = blockStart(lt.Unix()) - blockSeconds
+		}
+		r.saver.sweep(lt.AddDate(0, -config.BlockLogRetentionMonths, 0).Unix(), future)
+	}
 
 	res := r.transact(ctx, duty)
 	if ctx.Err() != nil {
@@ -429,7 +471,8 @@ func (r *Runner) tickOnce(ctx context.Context, onTick func()) (retick bool) {
 			logx.Limitedf(logx.Warn, "bridge reset failed: %v", err)
 		}
 	}
-	if out.Save || r.trust.SaveDue() {
+	if out.Save || r.trust.SaveDue() || r.saveAtStart {
+		r.saveAtStart = false
 		r.save(now)
 	}
 	r.publish(now)
@@ -469,22 +512,24 @@ func (r *Runner) transact(ctx context.Context, duty uint16) PollResult {
 // saver goroutine, so a slow SD card (seconds per fsync) never delays a tick or a command reply
 // (SPEC §8.6); a failed write marks the state dirty again at the next tick.
 func (r *Runner) save(now time.Time) {
-	r.core.MarkLogged(math.MaxInt64) // no half-hour log yet
 	rec := r.trust.Record()
 	r.trust.MarkPersisted(rec) // even if the write fails: a stale record only shortens trust
 	if r.statePath == "" {
+		r.core.MarkLogged(math.MaxInt64) // no state path, so no half-hour log
 		r.core.MarkSaved(now)
 		return
 	}
-	cs, _ := r.core.Cost()
-	f := state.File{Settings: r.core.Settings(), Clock: rec, Cost: cs}
+	// Every save reflects what the log holds: blocks that have reached it are not written again.
+	last, _ := r.saver.logState()
+	r.core.MarkLogged(last)
+	cs, ul := r.core.Cost()
+	f := state.File{Settings: r.core.Settings(), Clock: rec, Cost: cs, Unlogged: ul}
 	if r.async {
 		r.saver.put(f)
 		r.core.MarkSaved(now)
 		return
 	}
-	if err := r.saver.write(r.statePath, f); err != nil {
-		logSaveError(r.statePath, err)
+	if r.saver.writeAll(f) != nil { // writeAll has logged it
 		return
 	}
 	r.core.MarkSaved(now)
@@ -505,9 +550,10 @@ func logSaveError(path string, err error) {
 // saver writes state files on its own goroutine (started by Run), one at a time and in order. Only
 // the newest pending file is kept: an older one that has not been written yet is superseded.
 type saver struct {
-	path string
-	mu   sync.Mutex
-	cond *sync.Cond
+	path    string
+	logPath string // the half-hour log (SPEC §8.10.4)
+	mu      sync.Mutex
+	cond    *sync.Cond
 	// pending is the file to write next; queued counts put calls and written the last put whose
 	// file has been written (or whose write failed). failed is set by a failed write.
 	pending         *state.File
@@ -515,10 +561,21 @@ type saver struct {
 	failed, closed  bool
 	done            chan struct{}
 	write           func(path string, f state.File) error // state.Save; a test hook
+	// lastLogged is the start of the last entry known to be in the half-hour log, and logEntries the
+	// number of entries in it (guarded by mu).
+	lastLogged int64
+	logEntries int
+	appendLog  func(string, []model.LogEntry) error // state.AppendBlockLog; a test hook
+	// A retention sweep is pending while sweepCutoff != 0. sweeps counts the requests and swept the
+	// last one that has run.
+	sweepCutoff, sweepFuture int64
+	sweeps, swept            uint64
+	sweepLog                 func(string, int64, int64) (state.SweepResult, error) // state.SweepBlockLog; a test hook
 }
 
 func newSaver(path string) *saver {
-	s := &saver{path: path, done: make(chan struct{}), write: state.Save}
+	s := &saver{path: path, done: make(chan struct{}), write: state.Save, appendLog: state.AppendBlockLog, sweepLog: state.SweepBlockLog,
+		logPath: filepath.Join(filepath.Dir(path), config.BlockLogFileName)}
 	s.cond = sync.NewCond(&s.mu)
 	return s
 }
@@ -533,27 +590,96 @@ func (s *saver) put(f state.File) {
 	s.cond.Broadcast()
 }
 
+// writeAll writes the state file, then appends to the half-hour log the unlogged entries that are
+// not in it yet (SPEC §8.10.4). It logs its own errors. Only a failed state write is returned: after
+// a failed append the entries are still in the state file and are tried again with the next save, so
+// it must not cause a save by itself.
+func (s *saver) writeAll(f state.File) error {
+	if err := s.write(s.path, f); err != nil {
+		logSaveError(s.path, err)
+		return err
+	}
+	s.mu.Lock()
+	last := s.lastLogged
+	s.mu.Unlock()
+	var todo []model.LogEntry
+	for _, e := range f.Unlogged {
+		if e.Start > last {
+			todo = append(todo, e)
+		}
+	}
+	if len(todo) == 0 {
+		return nil
+	}
+	if err := s.appendLog(s.logPath, todo); err != nil {
+		logx.Limitedf(logx.Error, "failed to append to half-hour log %s: %v", s.logPath, err)
+		return nil
+	}
+	s.mu.Lock()
+	s.lastLogged, s.logEntries = todo[len(todo)-1].Start, s.logEntries+len(todo)
+	s.mu.Unlock()
+	return nil
+}
+
+// logState returns the start of the last entry known to be in the log, and the number of entries.
+// While a sweep is waiting or running it reports 0 for the start: the sweep may remove entries, so
+// no queued block is taken as logged until it has run (SPEC §8.10.4).
+func (s *saver) logState() (lastLogged int64, entries int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.swept < s.sweeps {
+		return 0, s.logEntries
+	}
+	return s.lastLogged, s.logEntries
+}
+
+// sweep asks the writer goroutine to remove from the half-hour log the entries older than cutoff
+// and those starting after future (SPEC §8.10.4). It does not wait.
+func (s *saver) sweep(cutoff, future int64) {
+	s.mu.Lock()
+	s.sweepCutoff, s.sweepFuture = cutoff, future
+	s.sweeps++
+	s.mu.Unlock()
+	s.cond.Broadcast()
+}
+
 func (s *saver) loop() {
 	defer close(s.done)
 	s.mu.Lock()
 	for {
-		for s.pending == nil && !s.closed {
+		for s.pending == nil && s.sweepCutoff == 0 && !s.closed {
 			s.cond.Wait()
 		}
-		if s.pending == nil {
+		switch {
+		case s.pending != nil:
+			f, seq := *s.pending, s.queued
+			s.pending = nil
+			s.mu.Unlock()
+			err := s.writeAll(f)
+			s.mu.Lock()
+			s.failed = s.failed || err != nil
+			s.written = seq
+		case s.sweepCutoff != 0 && !s.closed:
+			cutoff, future, seq := s.sweepCutoff, s.sweepFuture, s.sweeps
+			s.sweepCutoff = 0
+			s.mu.Unlock()
+			res, err := s.sweepLog(s.logPath, cutoff, future)
+			switch {
+			case err != nil:
+				logx.Limitedf(logx.Warn, "half-hour log sweep failed: %v", err)
+			case res.Expired+res.Future+res.Unreadable > 0:
+				logx.Infof("half-hour log: removed %d entries older than 6 months, %d dated in the future and %d unreadable lines",
+					res.Expired, res.Future, res.Unreadable)
+			}
+			s.mu.Lock()
+			if err == nil {
+				s.lastLogged, s.logEntries = res.LastStart, res.Entries
+			}
+			s.swept = seq
+		default:
 			s.mu.Unlock()
 			return // closed and drained
 		}
-		f, seq := *s.pending, s.queued
-		s.pending = nil
-		s.mu.Unlock()
-		err := s.write(s.path, f)
-		if err != nil {
-			logSaveError(s.path, err)
-		}
-		s.mu.Lock()
-		s.failed = s.failed || err != nil
-		s.written = seq
 		s.cond.Broadcast()
 	}
 }
@@ -612,6 +738,9 @@ func (r *Runner) snapshot(now time.Time) model.Snapshot {
 	s.CPUTempC, s.CPUTempOK = r.cpu, r.cpuOK
 	s.RSSIdBm, s.RSSIOK = r.rssi, r.rssiOK
 	s.ClockSyncAge, s.ClockSyncKnown = r.trust.LastSync()
+	if r.saver != nil {
+		_, s.LogEntries = r.saver.logState()
+	}
 	return s
 }
 

@@ -123,6 +123,17 @@ const (
 // Currencies are the ISO 4217 codes the Currency select offers, default first (SPEC §8.10.1).
 var Currencies = []string{"GBP", "EUR", "USD", "AUD", "CAD", "CHF", "DKK", "NOK", "NZD", "PLN", "SEK"}
 
+// Half-hour log (SPEC §8.10.4).
+// Retention is counted in calendar months: the cut-off is AddDate(0, -BlockLogRetentionMonths, 0) of
+// the wall clock, the same date and time six months back, which is 181 to 184 days.
+const (
+	BlockLogFileName        = "halfhour.log"
+	BlockLogMaxBytes        = 4 << 20
+	BlockLogMaxLine         = 128
+	BlockLogRetentionMonths = 6
+	BlockLogSweepEvery      = 24 * time.Hour
+)
+
 // Reboot from Home Assistant (SPEC §8.8).
 const (
 	// RebootTimeout: a request still running after this long has failed; it is withdrawn.

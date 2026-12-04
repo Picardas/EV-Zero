@@ -359,6 +359,7 @@ func FuzzStateFile(f *testing.F) {
 	f.Add([]byte("mode=Smart\ndispatch=2026-12-02T23:30:00Z/2026-12-03T05:30:00Z\ndispatch=2026-12-01T01:00:00+01:00/2026-12-01T02:00:00Z\n"))
 	f.Add([]byte("dispatch=9999-12-31T22:00:00Z/9999-12-31T23:59:59Z\n"))
 	f.Add([]byte("peak_rate=0.3000\noff_peak_rate=0.0700\ncost_off_peak_kwh=12.345678\ncost_peak_kwh=3.500000\ncost_off_peak=0.8642\ncost_peak=1.0500\ncost_untimed_kwh=0.250000\ncost_last_block=1796254200\ncap_day=20261202\ncap_seconds=3600\nblock_start=1796256000\nblock_kwh=1.234567\nblock_charge_s=600\nblock_cap_s=3600\nblock_flags=du\n"))
+	f.Add([]byte("unlogged=2026-12-02T23:30:00Z 3.712345 off-peak 0.0700 0.2599 s -\nunlogged=2026-12-03T00:00:00Z 3.700000 off-peak 0.0700 0.2590 sd -\n"))
 	f.Add([]byte("cost_peak_kwh=0.0000004\n"))
 	f.Add([]byte("cost_off_peak=0.00004\n"))
 	f.Add([]byte("peak_rate=0.3000\noff_peak_rate=0.0700\nrates_set_unix=1796254200\noff_peak_start=1380\noff_peak_end=300\ncurrency=EUR\nsix_hour_rule=1\n"))
@@ -521,7 +522,7 @@ func TestF2_10_CostStateRoundTrip(t *testing.T) {
 		in := File{Settings: model.DefaultSettings(), Cost: costState(open)}
 		out := Format(in)
 		got, warns := Parse(out)
-		if len(warns) != 0 || got != in {
+		if len(warns) != 0 || got.Settings != in.Settings || got.Cost != in.Cost {
 			t.Errorf("open=%v: got %+v %q\nfile %q", open, got.Cost, warns, out)
 		}
 	}
@@ -628,5 +629,49 @@ func TestF2_10_CostStateInvalid(t *testing.T) {
 		if f.Settings.Mode != model.ModeSmart || f.Settings.Timers[0].Start != 425 || f.Settings.VoltageCorrection != 90 || !f.Settings.Tariff.SixHourRule {
 			t.Errorf("%s: another key was lost: %+v", c.name, f.Settings)
 		}
+	}
+}
+
+func TestF2_9_UnloggedInStateFile(t *testing.T) {
+	in := File{Settings: model.DefaultSettings()}
+	for _, l := range logExamples[:2] {
+		e, err := ParseLogEntry(l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.Unlogged = append(in.Unlogged, e)
+	}
+	out := Format(in)
+	got, warns := Parse(out)
+	if len(warns) != 0 || !slices.Equal(got.Unlogged, in.Unlogged) {
+		t.Errorf("got %+v %q\nfile %q", got.Unlogged, warns, out)
+	}
+	if strings.Count(string(out), "unlogged=") != 2 {
+		t.Errorf("file %q", out)
+	}
+	if strings.Contains(string(Format(File{Settings: model.DefaultSettings()})), "unlogged=") {
+		t.Error("no entries, but an unlogged line")
+	}
+}
+
+func TestF2_9_UnloggedInvalid(t *testing.T) {
+	line := func(i int) string {
+		return "unlogged=" + FormatLogEntry(model.LogEntry{Start: int64(1796254200 + 1800*i), KWh: 1}) + "\n"
+	}
+	var nine strings.Builder
+	for i := 0; i < 9; i++ {
+		nine.WriteString(line(i))
+	}
+	f, warns := Parse([]byte(nine.String()))
+	if len(f.Unlogged) != 8 || len(warns) != 1 || warns[0] != "state file: too many unlogged entries (ignored)" {
+		t.Errorf("nine lines: %d kept, %q", len(f.Unlogged), warns)
+	}
+	f, warns = Parse([]byte(line(0) + "unlogged=nonsense\n" + line(1)))
+	if len(f.Unlogged) != 2 || len(warns) != 1 || !strings.HasPrefix(warns[0], "state file: invalid unlogged=") {
+		t.Errorf("a bad line: %d kept, %q", len(f.Unlogged), warns)
+	}
+	f, warns = Parse([]byte(line(0) + line(0) + line(1)))
+	if len(f.Unlogged) != 2 || len(warns) != 1 {
+		t.Errorf("a repeated start: %d kept, %q", len(f.Unlogged), warns)
 	}
 }

@@ -43,6 +43,8 @@ type File struct {
 	Settings model.Settings
 	Clock    model.ClockSync // zero if the file has none
 	Cost     model.CostState // zero if the file has none (SPEC §8.10)
+	// Unlogged are the closed blocks not yet in the half-hour log, oldest first (SPEC §8.10.4).
+	Unlogged []model.LogEntry
 }
 
 const (
@@ -113,6 +115,8 @@ func Parse(data []byte) (File, []string) {
 		capSecF                float64
 		capDayOK, capSecOK     bool
 		block                  = map[string]string{} // the raw block_* values
+		unlogged               []model.LogEntry
+		tooMany                bool
 	)
 	for line := range bytes.Lines(data) {
 		key, val, ok := strings.Cut(strings.TrimSpace(string(line)), "=")
@@ -266,6 +270,17 @@ func Parse(data []byte) (File, []string) {
 				continue
 			}
 			capSecF, capSecOK = roundTo(v, 1), true
+		case "unlogged":
+			if len(unlogged) >= config.CostUnloggedMax {
+				tooMany = true
+				continue
+			}
+			e, err := ParseLogEntry(val)
+			if err != nil {
+				bad(key, val)
+				continue
+			}
+			unlogged = append(unlogged, e)
 		case "block_start", "block_kwh", "block_charge_s", "block_cap_s", "block_flags":
 			block[key] = val
 		case keyBootID:
@@ -320,11 +335,22 @@ func Parse(data []byte) (File, []string) {
 			warns = append(warns, incompleteOpen)
 		}
 	}
+	if tooMany {
+		warns = append(warns, "state file: too many unlogged entries (ignored)")
+	}
+	var kept []model.LogEntry
+	for _, e := range unlogged {
+		if len(kept) > 0 && e.Start <= kept[len(kept)-1].Start {
+			bad("unlogged", FormatLogEntry(e))
+			continue
+		}
+		kept = append(kept, e)
+	}
 	if s.Mode == model.ModeOn {
 		s.Mode = model.ModeOff
 		warns = append(warns, PowerLossWarning)
 	}
-	f := File{Settings: s, Cost: cost}
+	f := File{Settings: s, Cost: cost, Unlogged: kept}
 	switch {
 	case haveID && haveBT:
 		f.Clock = model.ClockSync{BootID: bootID, Boottime: bt}
@@ -433,6 +459,9 @@ func Format(f File) []byte {
 		b = append(b, "six_hour_rule=1\n"...)
 	}
 	b = appendCost(b, f.Cost)
+	for _, e := range f.Unlogged {
+		b = append(b, "unlogged="+FormatLogEntry(e)+"\n"...)
+	}
 	if c := f.Clock; model.ValidBootID(c.BootID) && c.Boottime >= 0 && c.Boottime/time.Second <= maxBoottimeS {
 		b = fmt.Appendf(b, "%s=%s\n%s=%d\n", keyBootID, c.BootID, keyBoottimeS, int64(c.Boottime/time.Second))
 	}
@@ -460,6 +489,11 @@ func saveAtomic(path string, data []byte) error {
 		return err
 	}
 	// The rename is durable only once the directory entry is flushed.
+	return syncDir(path)
+}
+
+// syncDir flushes the directory that holds path, so that a new or renamed entry is durable.
+func syncDir(path string) error {
 	d, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err

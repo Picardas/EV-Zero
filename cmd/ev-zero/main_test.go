@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -455,6 +456,108 @@ func TestF1_26_DaemonMockSmart(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "shutting down cleanly"); n != 1 {
 		t.Errorf("shutdown logged %d times:\n%s", n, logs.String())
+	}
+}
+
+// TestF2_9_DaemonMockHalfHourLog charges across a half-hour boundary in a mock daemon and checks
+// the half-hour log and the state file (SPEC §8.10.4).
+func TestF2_9_DaemonMockHalfHourLog(t *testing.T) {
+	logs := captureLogs(t)
+	dir := t.TempDir()
+	key := writeKey(t, dir, "key", base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))+"\n", 0o600)
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	t.Setenv("NOTIFY_SOCKET", "")
+	sock := filepath.Join(dir, "c.sock")
+	clk := &testClock{}
+	o := daemonOptions{
+		hwOptions: hwOptions{mock: true},
+		listen:    "127.0.0.1:0",
+		keyPath:   key,
+		statePath: filepath.Join(dir, "state"),
+		sockPath:  sock,
+		now:       clk.now,
+		tick:      100 * time.Millisecond,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan int, 1)
+	go func() { done <- runDaemon(ctx, o) }()
+	waitFor(t, func() bool { return strings.Contains(logs.String(), "EV-Zero daemon started (mode=Off, mock=yes)") })
+	waitFor(t, func() bool { _, err := os.Stat(sock); return err == nil })
+	const lim = 5 * time.Second
+	ok := func(req string) {
+		t.Helper()
+		if reply, isErr, err := ctrl.Request(sock, req); err != nil || isErr || !strings.HasPrefix(reply, "OK") {
+			t.Fatalf("%s: %q %v", req, reply, err)
+		}
+	}
+	energy := func() string {
+		out, _, _ := ctrl.Request(sock, "status")
+		for _, l := range strings.Split(out, "\n") {
+			if strings.HasPrefix(l, "energy_total:") {
+				return l
+			}
+		}
+		return ""
+	}
+	pollEnergy := func(changed func(string) bool) {
+		t.Helper()
+		for end := time.Now().Add(lim); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+			if changed(energy()) {
+				return
+			}
+		}
+		t.Fatalf("energy_total never changed; last %q", energy())
+	}
+
+	// (1), (2)
+	for _, req := range []string{"mock sync", "mock clock=2030-01-01T10:20:00Z", "smart",
+		"dispatch 2030-01-01T10:00:00Z/2030-01-01T12:00:00Z", "mock charge"} {
+		ok(req)
+	}
+	clk.advance(16 * time.Second)
+	waitStatus(t, sock, "applied_charging:   yes", lim)
+	// (3)
+	pollEnergy(func(l string) bool { return l != "" && !strings.Contains(l, "0.000 kWh") })
+	// (4)
+	ok("mock clock=2030-01-01T10:30:10Z")
+	// (5)
+	logPath := filepath.Join(dir, config.BlockLogFileName)
+	var lines []string
+	for end := time.Now().Add(lim); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		b, err := os.ReadFile(logPath)
+		if err == nil {
+			lines = strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+			if len(lines) == 2 {
+				break
+			}
+		}
+	}
+	line := regexp.MustCompile(`^2030-01-01T10:00:00Z [0-9]+\.[0-9]{6} off-peak - - s?d -$`)
+	if len(lines) != 2 || lines[0] != "# ev-zero half-hour log v1: start kwh band rate cost flags confirmed" || !line.MatchString(lines[1]) {
+		t.Fatalf("half-hour log: %q", lines)
+	}
+	// (5a)
+	before := energy()
+	clk.advance(10 * time.Second)
+	pollEnergy(func(l string) bool { return l != "" && l != before })
+	// (6)
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("exit code %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("daemon did not stop")
+	}
+	if !strings.Contains(logs.String(), "charge stopped (board confirmed duty 0)") {
+		t.Errorf("log missing the charge stop:\n%s", logs.String())
+	}
+	// (7)
+	st, err := os.ReadFile(o.statePath)
+	if err != nil || !strings.Contains(string(st), "\ncost_last_block=1893492000\n") ||
+		!strings.Contains(string(st), "\nblock_start=1893493800\n") || strings.Contains(string(st), "unlogged=") {
+		t.Errorf("state file: %v\n%s", err, st)
 	}
 }
 
